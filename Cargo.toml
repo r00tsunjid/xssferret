@@ -1,6 +1,6 @@
 [package]
 name = "xssferret"
-version = "0.9.0"
+version = "0.10.0"
 edition = "2021"
 description = "Rust XSS scanner: reflection check, context detection, payload fuzzing, blind callbacks, DOM sink grep, headless-browser verification"
 license = "MIT"
@@ -16,6 +16,12 @@ serde_json = "1"
 anyhow = "1"
 chromiumoxide = { version = "0.9", default-features = false }
 futures = "0.3"
+oxc_allocator = "0.165"
+oxc_ast = "0.165"
+oxc_ast_visit = "0.165"
+oxc_parser = { version = "0.165", default-features = false }
+oxc_span = "0.165"
+oxc_syntax = "0.165"
 
 [profile.release]
 opt-level = 3
