@@ -1,5 +1,5 @@
 [package]
-name = "xss-hunter"
+name = "xssferret"
 version = "0.3.0"
 edition = "2021"
 description = "Rust XSS scanner: reflection check, context detection, payload fuzzing, blind callbacks, DOM sink grep, headless-browser verification"

@@ -1,4 +1,4 @@
-# xss-hunter 🦀
+# xssferret 🦀
 
 [![Rust](https://img.shields.io/badge/Rust-stable-orange?logo=rust)](https://rustup.rs)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
@@ -46,57 +46,57 @@ Requires Rust (https://rustup.rs). `--verify` / `--dynamic` also need a
 local Chrome/Chromium (auto-detected, or pass `--chrome-path`).
 
 ```bash
-git clone <your-repo>/xss-hunter
-cd xss-hunter
+git clone <your-repo>/xssferret
+cd xssferret
 cargo build --release
-# binary: target/release/xss-hunter
+# binary: target/release/xssferret
 ```
 
 ## Usage
 
 ```bash
 # Crawl: map links, forms, robots/sitemap seeds, JS endpoints
-xss-hunter crawl "https://target.example/" --max-pages 40
+xssferret crawl "https://target.example/" --max-pages 40
 
 # Scan: reflection + multi-context + payload fuzzing
-xss-hunter scan "https://target.example/search?q=test"
+xssferret scan "https://target.example/search?q=test"
 
 # Deep scan: per-char classification, header reflection, encoder rotation,
 # WAF hint, browser verification + dynamic DOM canary
-xss-hunter scan "https://target.example/search?q=test" \
+xssferret scan "https://target.example/search?q=test" \
   --per-char --scan-headers --encoders --verify --dynamic-dom
 
 # POST form / JSON body parameters
-xss-hunter scan "https://target.example/submit?msg=hi" --post
-xss-hunter scan "https://target.example/api/comment?msg=hi" --post --json
+xssferret scan "https://target.example/submit?msg=hi" --post
+xssferret scan "https://target.example/api/comment?msg=hi" --post --json
 
 # DOM XSS only (static taint + postMessage; add --dynamic for real browser)
-xss-hunter dom "https://target.example/page" --dynamic
+xssferret dom "https://target.example/page" --dynamic
 
 # Everything: crawl, then scan every discovered param'd URL + DOM
-xss-hunter full "https://target.example/search?q=test" \
+xssferret full "https://target.example/search?q=test" \
   --format html --output report.html
 
 # Authenticated, one param, JSON report
-xss-hunter scan "https://target.example/profile?name=x" --param name \
+xssferret scan "https://target.example/profile?name=x" --param name \
   --cookie "session=abc123" --format json --output report.json
 
 # Pipeline mode (gau / waybackurls style), concurrent
-cat urls.txt | xss-hunter scan --list - --threads 10 --format json
+cat urls.txt | xssferret scan --list - --threads 10 --format json
 
 # Blind XSS: generate tokenised payloads, run your own collector
-xss-hunter blind --callback https://your-id.oast.site --label ticket_subject
-xss-hunter listen --port 8000
+xssferret blind --callback https://your-id.oast.site --label ticket_subject
+xssferret listen --port 8000
 # …or inject blind payloads during a scan (opt-in)
-xss-hunter scan "https://target.example/feedback?msg=hi" \
+xssferret scan "https://target.example/feedback?msg=hi" \
   --blind "https://your-id.oast.site" --blind-inject
 
 # Print payloads only (no requests sent)
-xss-hunter payloads --context attribute_double
-xss-hunter payloads --context script --blind "https://your-id.oast.site"
+xssferret payloads --context attribute_double
+xssferret payloads --context script --blind "https://your-id.oast.site"
 ```
 
-Run `xss-hunter <command> --help` for all options (`--timeout`, `--delay`,
+Run `xssferret <command> --help` for all options (`--timeout`, `--delay`,
 `--chrome-path`, `--verify-timeout`, `--reflect-only`, …).
 
 ## How it works
