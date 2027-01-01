@@ -1,4 +1,4 @@
-//! xss-hunter — Rust XSS scanner combining:
+//! xssferret — Rust XSS scanner combining:
 //!   kxss-style reflection check, context detection, XSStrike/Dalfox-style
 //!   payload fuzzing, blind-XSS callback payloads, DOM sink/source grep,
 //!   JSON + text reporting.
@@ -22,7 +22,7 @@ use std::time::Duration;
 use url::Url;
 
 #[derive(Parser)]
-#[command(name = "xss-hunter", version, about = "Rust XSS scanner (authorized testing only)")]
+#[command(name = "xssferret", version, about = "Rust XSS scanner (authorized testing only)")]
 struct Cli {
     #[command(subcommand)]
     cmd: Cmd,
@@ -598,7 +598,7 @@ async fn verify_findings(targets: &mut [UrlReport], args: &ScanArgs) {
 
 fn print_text(report: &Report) -> String {
     let mut s = String::new();
-    s.push_str(&format!("xss-hunter v{}\n", report.version));
+    s.push_str(&format!("xssferret v{}\n", report.version));
     for t in &report.targets {
         s.push_str(&format!("\n[*] {} (HTTP {})\n", t.url, t.status_code.map(|c| c.to_string()).unwrap_or_else(|| "-".into())));
         if let Some(w) = &t.waf_hint {
@@ -681,9 +681,9 @@ fn esc(s: &str) -> String {
 
 fn html_report(report: &Report) -> String {
     let mut b = String::new();
-    b.push_str("<!DOCTYPE html><html><head><meta charset=\"utf-8\"><title>xss-hunter Report</title>");
+    b.push_str("<!DOCTYPE html><html><head><meta charset=\"utf-8\"><title>xssferret Report</title>");
     b.push_str("<style>body{font-family:system-ui,sans-serif;max-width:1100px;margin:2rem auto;padding:0 1rem;background:#0b0f14;color:#e6edf3}h1,h2{color:#58a6ff}table{border-collapse:collapse;width:100%;margin-bottom:1.2rem}th,td{border:1px solid #30363d;padding:6px 10px;font-size:13px;text-align:left;vertical-align:top}th{background:#161b22}.high{color:#ff7b72;font-weight:bold}code{background:#161b22;padding:2px 4px;border-radius:4px}.remediation{background:#141a21;border-left:3px solid #58a6ff;padding:.6rem 1rem;margin-bottom:1.5rem;font-size:13px}</style></head><body>");
-    b.push_str(&format!("<h1>xss-hunter v{} Report</h1>", report.version));
+    b.push_str(&format!("<h1>xssferret v{} Report</h1>", report.version));
     if let Some(c) = &report.crawl {
         b.push_str(&format!("<h2>Crawl</h2><p>{} pages, {} forms, {} JS-mined endpoints.</p>",
             c.pages_visited.len(), c.forms_found.len(), c.js_endpoints.len()));
@@ -782,14 +782,14 @@ async fn run_scan(client: &reqwest::Client, urls: Vec<String>, args: &ScanArgs,
             t.dom_findings.iter().filter(|d| d.confidence == "high").count();
         *summary.entry("dom_confirmed".into()).or_default() += t.dom_dynamic_hits.len();
     }
-    Ok(Report { tool: "xss-hunter", version: env!("CARGO_PKG_VERSION"),
+    Ok(Report { tool: "xssferret", version: env!("CARGO_PKG_VERSION"),
         targets, summary, crawl, remediation: remediation() })
 }
 
 fn make_client(timeout: u64) -> Result<reqwest::Client> {
     Ok(reqwest::Client::builder()
         .timeout(Duration::from_secs(timeout))
-        .user_agent("xss-hunter (authorized testing)")
+        .user_agent("xssferret (authorized testing)")
         .build()?)
 }
 
@@ -838,7 +838,7 @@ async fn main() -> Result<()> {
             rep.findings.clear();
             let mut targets = vec![rep];
             if dynamic { verify_findings(&mut targets, &args).await; }
-            let report = Report { tool: "xss-hunter", version: env!("CARGO_PKG_VERSION"),
+            let report = Report { tool: "xssferret", version: env!("CARGO_PKG_VERSION"),
                 summary: BTreeMap::from([("targets".into(), 1)]),
                 targets, crawl: None, remediation: remediation() };
             output_report(&report, &format, &output)
