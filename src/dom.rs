@@ -691,7 +691,76 @@ pub fn taint_track(origin: &str, code: &str) -> Vec<DomFinding> {
         }
         findings.sort_by_key(|f| f.line);
     }
+    // Dedupe identical findings (same script+line+reason) -- AST,
+    // heuristic and postMessage passes can overlap on one line.
+    let mut seen = std::collections::BTreeSet::new();
+    findings.retain(|f| seen.insert(
+        (f.script.clone(), f.line, f.confidence.clone(), f.reason.clone())));
     findings
+}
+
+/// True when every taint reference on the line (tainted vars and
+/// source patterns) sits inside a known sanitizer call, e.g.
+/// `el.innerHTML = DOMPurify.sanitize(q)` on the same line as the
+/// source that tainted `q`. The old check (`sanitized && !has_source`)
+/// flagged exactly that as high when source+sink shared a line.
+fn sanitizer_wraps_taint(line: &str, tainted: &BTreeSet<String>) -> bool {
+    // sanitizer call spans (start..matching close paren)
+    let mut spans: Vec<(usize, usize)> = Vec::new();
+    for san in SANITIZERS {
+        let mut from = 0;
+        while let Some(rel) = line[from..].find(san) {
+            let start = from + rel;
+            if let Some(open_rel) = line[start..].find('(') {
+                let open = start + open_rel;
+                let mut depth = 0i32;
+                let mut end = line.len();
+                for (i, c) in line[open..].char_indices() {
+                    match c {
+                        '(' => depth += 1,
+                        ')' => { depth -= 1; if depth == 0 { end = open + i; break; } }
+                        _ => {}
+                    }
+                }
+                spans.push((start, end));
+            }
+            from = start + san.len();
+        }
+    }
+    if spans.is_empty() { return false; }
+    let inside = |pos: usize| spans.iter().any(|(a, b)| pos >= *a && pos <= *b);
+    // any tainted var / source outside a sanitizer span?
+    for v in tainted {
+        let mut from = 0;
+        while let Some(rel) = line[from..].find(v.as_str()) {
+            let pos = from + rel;
+            // assignment target `q = ...` is a definition, not a use
+            let after = line[pos + v.len()..].trim_start();
+            if !inside(pos) && !after.starts_with('=') {
+                // only count word-boundary uses for plain idents
+                if v.contains('.') || word_in(&line[pos..], v) {
+                    return false;
+                }
+            }
+            from = pos + v.len();
+        }
+    }
+    for src in SOURCE_PATTERNS {
+        let mut from = 0;
+        while let Some(rel) = line[from..].find(src) {
+            let pos = from + rel;
+            if !inside(pos) {
+                // source feeding a variable that is then sanitized is
+                // fine; source directly in the sink expression is not.
+                // Heuristic: source after the sink marker = direct.
+                let sink_pos = SINK_PATTERNS.iter()
+                    .filter_map(|p| line.find(p)).min().unwrap_or(usize::MAX);
+                if pos > sink_pos { return false; }
+            }
+            from = pos + src.len();
+        }
+    }
+    true
 }
 
 fn taint_track_heuristic(origin: &str, code: &str) -> Vec<DomFinding> {
@@ -750,14 +819,20 @@ fn taint_track_heuristic(origin: &str, code: &str) -> Vec<DomFinding> {
 
     let original_lines: Vec<&str> = original.lines().collect();
     let mut findings = Vec::new();
-    for (idx, line) in code.lines().enumerate() {
+    // Sink scan per STATEMENT, not per line: minified code puts
+    // `const q = location.search...; el.innerHTML = '<b>hi</b>';
+    // el.textContent = q;` on one line -- line-level source+sink
+    // co-occurrence flagged that safe pattern high (FP).
+    for (line_no, stmt) in &stmts {
+        let idx = line_no - 1;
+        let line: &str = stmt;
         let has_sink = SINK_PATTERNS.iter().any(|s| line.contains(s))
             || ((line.contains("setTimeout(") || line.contains("setInterval("))
                 && (line.contains('"') || line.contains('\'')));
         if !has_sink { continue; }
         // which function (if any) encloses this line?
         let line_off: usize = code.lines().take(idx).map(|l| l.len() + 1).sum();
-        let line_end = line_off + line.len();
+        let line_end = line_off + code.lines().nth(idx).map_or(0, |l| l.len());
         // overlap, not containment: `export function show(v){ sink }`
         // has the sink on the same line the function starts on
         let enclosing: Vec<&FuncDef> = funcs.iter()
@@ -774,7 +849,8 @@ fn taint_track_heuristic(origin: &str, code: &str) -> Vec<DomFinding> {
                 .map(|p| format!("{}({})", f.name, p)).collect::<Vec<_>>()
         }).collect();
         let closure_hit = !enclosing.is_empty() && !used.is_empty();
-        let (confidence, reason) = if sanitized && !has_source {
+        let (confidence, reason) = if sanitized
+            && (!has_source || sanitizer_wraps_taint(line, &tainted)) {
             ("low", "sink value passes through a known sanitizer -- verify it is applied correctly".to_string())
         } else if has_source {
             ("high", "source and sink on same line".to_string())
@@ -807,14 +883,37 @@ fn taint_track_heuristic(origin: &str, code: &str) -> Vec<DomFinding> {
         let window = &code[start..window_end];
         if window.contains("message") {
             let param = {
-                let open = window.find('(');
-                let p = open.and_then(|open| {
+                // handler shapes: function(e){}, (e)=>{}, e=>{},
+                // async e=>{} -- the arrow-without-parens form used
+                // to fall back to "event" and miss `e.data` entirely.
+                let p = (|| -> Option<String> {
+                    let open = window.find('(')?;
                     let after_comma = window[open..].find(',')? + open;
-                    let hopen = window[after_comma..].find('(')? + after_comma;
-                    let hclose = window[hopen..].find(')')? + hopen;
-                    let p = window[hopen + 1..hclose].split(',').next()?.trim().to_string();
-                    if is_ident(&p) { Some(p) } else { None }
-                });
+                    let rest = window[after_comma + 1..].trim_start();
+                    let rest = rest.strip_prefix("async ").unwrap_or(rest).trim_start();
+                    if let Some(stripped) = rest.strip_prefix("function") {
+                        let hopen = stripped.find('(')?;
+                        let hclose = stripped[hopen..].find(')')? + hopen;
+                        let p = stripped[hopen + 1..hclose]
+                            .split(',').next()?.trim().to_string();
+                        return if is_ident(&p) { Some(p) } else { None };
+                    }
+                    if rest.starts_with('(') {
+                        let hclose = rest.find(')')?;
+                        let p = rest[1..hclose].split(',').next()?
+                            .trim().to_string();
+                        return if is_ident(&p) { Some(p) } else { None };
+                    }
+                    // bare arrow param: ident =>
+                    let ident: String = rest.chars()
+                        .take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '$')
+                        .collect();
+                    if is_ident(&ident)
+                        && rest[ident.len()..].trim_start().starts_with("=>") {
+                        return Some(ident);
+                    }
+                    None
+                })();
                 p.unwrap_or_else(|| "event".into())
             };
             if window.contains(&format!("{param}.data"))
@@ -1059,6 +1158,13 @@ mod taint_tests {
     fn high(code: &str) -> Vec<DomFinding> {
         taint_track("inline", code).into_iter().filter(|f| f.confidence == "high").collect()
     }
+    #[test]
+    fn literal_innerhtml_same_line_as_source_is_not_high() {
+        let code = "const q=new URLSearchParams(location.search).get('q');document.getElementById('o').innerHTML='<b>hi</b>';document.getElementById('o').textContent=q;";
+        let f = taint_track("inline", code);
+        assert!(f.iter().all(|x| x.confidence != "high"), "{f:?}");
+    }
+
     #[test]
     fn cross_line_and_postmessage() {
         let code = "var h = location.hash;\nvar x = h;\ndocument.getElementById('a').innerHTML = x;\nwindow.addEventListener('message', function(e){ el.innerHTML = e.data; });";

@@ -241,9 +241,18 @@ struct ScanArgs {
     #[arg(long)]
     reflect_only: bool,
     /// Verify reflected_unencoded findings in headless Chrome: load the
-    /// payload URL and check the alert actually executes (verified=true/false)
+    /// payload URL and check the alert actually executes (verified=true/false).
+    /// ON by default for `domain` (accuracy: unverified != confirmed);
+    /// opt-in for scan/full. Use --no-verify to disable.
     #[arg(long)]
     verify: bool,
+    /// Disable headless-Chrome verification (domain verifies by default)
+    #[arg(long)]
+    no_verify: bool,
+    /// Keep duplicate findings (default: dedupe same host+path+param+status,
+    /// keeping the highest-confidence occurrence and counting the rest)
+    #[arg(long)]
+    no_dedupe: bool,
     /// Path to Chrome/Chromium binary for --verify
     /// (default: $CHROME_PATH / $CHROME, then common install paths / PATH)
     #[arg(long)]
@@ -360,8 +369,13 @@ struct DomainArgs {
     #[arg(long)] login_steps: Option<String>,
     /// Name of the env var holding the TOTP secret for MFA login
     #[arg(long)] totp_env: Option<String>,
-    /// Verify findings in headless Chrome (payload must execute)
+    /// Verify findings in headless Chrome (payload must execute).
+    /// Default ON for domain when Chrome is available; --no-verify disables.
     #[arg(long)] verify: bool,
+    /// Disable default headless-Chrome verification for domain
+    #[arg(long)] no_verify: bool,
+    /// Keep duplicate findings (default: dedupe, count occurrences)
+    #[arg(long)] no_dedupe: bool,
     #[arg(long, value_enum, default_value_t = Format::Text)] format: Format,
     #[arg(long)] output: Option<String>,
     /// Also crawl/test subdomains of the target
@@ -445,10 +459,65 @@ struct Finding {
     /// Per-char survival classification (--per-char)
     char_status: BTreeMap<String, String>,
     likely_exploitable: bool,
+    /// 0-100 confidence this is real, executable XSS (see
+    /// confidence_reasons). Verified execution = 100; verified
+    /// non-execution caps at 10; inert/non-HTML/blocked reflections
+    /// score low and are NOT counted as confirmed.
+    #[serde(default)]
+    confidence: u8,
+    /// high (>=80) | medium (50-79) | low (<50)
+    #[serde(default)]
+    confidence_level: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    confidence_reasons: Vec<String>,
+    /// raw | entity_encoded | url_encoded | double_url_encoded |
+    /// js_unicode | case_mangled | not_reflected
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reflection_encoding: Option<String>,
+    /// Precise landing spot of the confirmed/inert payload
+    /// (html, attribute_double, script_string, textarea, ...)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    landing_context: Option<String>,
+    /// How many duplicate occurrences were deduped into this finding
+    #[serde(default = "one_usize", skip_serializing_if = "is_one")]
+    occurrences: usize,
+}
+
+#[allow(dead_code)]
+fn one_usize() -> usize { 1 }
+fn is_one(n: &usize) -> bool { *n <= 1 }
+
+fn confidence_level(score: u8) -> String {
+    if score >= 80 { "high" } else if score >= 50 { "medium" } else { "low" }.into()
+}
+
+impl Finding {
+    fn set_confidence(&mut self, score: u8, reason: impl Into<String>) {
+        self.confidence = score.min(100);
+        self.confidence_level = confidence_level(self.confidence);
+        let r = reason.into();
+        if !r.is_empty() && !self.confidence_reasons.contains(&r) {
+            self.confidence_reasons.push(r);
+        }
+    }
+    fn is_confirmed_status(&self) -> bool {
+        (self.status == "reflected_unencoded" || self.status == "stored_unencoded")
+            && self.verified != Some(false)
+    }
 }
 
 #[derive(Serialize, Default, Clone)]
-struct HeaderReflection { header: String, reflected_directly: bool }
+struct HeaderReflection {
+    header: String,
+    /// True only if probe meta-chars survived raw in an executable
+    /// landing (a bare alphanumeric marker reflecting is not enough:
+    /// it survives HTML-encoding too).
+    reflected_directly: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    landing_context: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reflection_encoding: Option<String>,
+}
 
 #[derive(Serialize, Default)]
 struct UrlReport {
@@ -504,6 +573,51 @@ fn set_param(base: &Url, name: &str, value: &str) -> Url {
 }
 
 struct Resp { code: u16, body: String, headers: Vec<(String, String)> }
+
+impl Resp {
+    fn header(&self, name: &str) -> Option<&str> {
+        self.headers.iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.as_str())
+    }
+    fn content_type(&self) -> String {
+        self.header("content-type").unwrap_or("").to_ascii_lowercase()
+    }
+    /// Only HTML documents execute reflected markup directly. JSON /
+    /// text / XML / JS responses reflecting a payload verbatim are a
+    /// classic scanner false positive (may still matter if consumed
+    /// unsafely downstream -- reported, but not as confirmed XSS).
+    /// Missing content-type is treated as HTML (browser sniffing).
+    fn is_html(&self) -> bool {
+        let ct = self.content_type();
+        let ct = ct.split(';').next().unwrap_or("").trim();
+        if ct.is_empty() { return true; }
+        if self.header("content-disposition")
+            .map_or(false, |v| v.to_ascii_lowercase().contains("attachment")) {
+            return false;
+        }
+        matches!(ct, "text/html" | "application/xhtml+xml")
+    }
+    /// CSP that blocks inline script/event handlers: reflection is
+    /// real but execution is (currently) prevented -> lower score.
+    fn csp_blocks_inline(&self) -> bool {
+        let Some(csp) = self.header("content-security-policy") else { return false };
+        let csp = csp.to_ascii_lowercase();
+        for directive in ["script-src", "default-src"] {
+            for part in csp.split(';') {
+                let part = part.trim();
+                if part.starts_with(directive) {
+                    return !part.contains("'unsafe-inline'")
+                        && !part.contains("'unsafe-eval'");
+                }
+            }
+        }
+        false
+    }
+    fn is_block_status(&self) -> bool {
+        matches!(self.code, 401 | 403 | 406 | 429 | 503)
+    }
+}
 
 async fn fetch(
     client: &reqwest::Client,
@@ -717,9 +831,12 @@ async fn scan_url(client: &reqwest::Client, raw: &str, args: &ScanArgs) -> UrlRe
         rep.blind_payloads = payloads::blind(cb);
     }
 
-    // Baseline fetch for DOM sink/source grep
+    // Baseline fetch for DOM sink/source grep + differential
+    // accuracy checks (static payload occurrences, content-type).
+    let mut baseline_body = String::new();
     match fetch(client, &base, args).await {
         Ok(r) => {
+            baseline_body = r.body.clone();
             rep.status_code = Some(r.code);
             rep.waf_hint = waf::detect(&r.headers, &r.body, r.code);
             rep.dom_hits = dom::grep(&r.body);
@@ -804,15 +921,55 @@ async fn scan_url(client: &reqwest::Client, raw: &str, args: &ScanArgs) -> UrlRe
         return rep;
     }
 
+    // Blind injection helper: stored/blind params often do NOT
+    // reflect in the immediate response, so blind payloads must be
+    // sent even when the reflection probe finds nothing (the old
+    // reflection-gated path silently skipped exactly those).
+    let blind_inject = |rep: &mut UrlReport, param: &str, ctx: &Context| {
+        if args.blind_inject {
+            if let Some(cb) = &args.blind {
+                rep.findings.push(Finding {
+                    url: raw.to_string(),
+                    parameter: param.to_string(),
+                    context: ctx.to_string(),
+                    payload: Some(format!("blind callback -> {cb}")),
+                    status: "blind_injected".into(),
+                    snippet: "watch your callback listener".into(),
+                    contexts: vec![ctx.to_string()],
+                    confidence: 20,
+                    confidence_level: confidence_level(20),
+                    confidence_reasons: vec![
+                        "blind payload injected; unconfirmed until a callback hit arrives".into()],
+                    occurrences: 1,
+                    ..Default::default()
+                });
+            }
+        }
+    };
+
     for param in &params {
-        // 1) Reflection check (kxss-style probe)
-        let body = match send_value(client, &base, param, &payloads::probe(), args).await {
-            Ok(r) => r.body,
+        // 1) Reflection check (kxss-style probe, random marker so a
+        // static/stored fixed marker cannot fake reflection)
+        let marker = format!("xssferret{}", payloads::random_marker(10));
+        let probe_resp = match send_value(
+            client, &base, param, &payloads::probe_with(&marker), args).await {
+            Ok(r) => r,
             Err(_) => continue,
         };
-        let reflections = context::analyze(&body, payloads::MARKER);
+        let body = probe_resp.body.clone();
+        let reflections = context::analyze(&body, &marker);
         if reflections.is_empty() {
-            continue; // not reflected at all
+            // Not reflected: still send blind payloads if asked.
+            if args.blind_inject {
+                if let Some(cb) = &args.blind {
+                    let set = blind::generate(cb, param);
+                    for payload in &set.payloads {
+                        let _ = send_value(client, &base, param, payload, args).await;
+                    }
+                }
+                blind_inject(&mut rep, param, &Context::Unknown);
+            }
+            continue;
         }
         // Use the most dangerous context seen for this parameter
         let best = reflections
@@ -844,6 +1001,8 @@ async fn scan_url(client: &reqwest::Client, raw: &str, args: &ScanArgs) -> UrlRe
             payload_source: None,
             char_status: BTreeMap::new(),
             likely_exploitable: false,
+            occurrences: 1,
+            ..Default::default()
         };
         if args.per_char {
             finding.char_status = probe_char_status(client, &base, param, args).await;
@@ -851,9 +1010,18 @@ async fn scan_url(client: &reqwest::Client, raw: &str, args: &ScanArgs) -> UrlRe
                 .any(|(c, st)| st == "raw" && "<>\"'`".contains(c.as_str()));
         }
 
-        // 2) Payload fuzzing across every context; encoder rotation optional.
-        // Confirmed only if the raw payload reflects verbatim (server decoded
-        // the encoding) or the sent payload itself reflects for none/case.
+        // 2) Payload fuzzing across every context; encoder rotation
+        // optional. ACCURACY GATE: verbatim reflection alone is NOT
+        // confirmation. A payload confirms only if (a) a new
+        // occurrence (not in the baseline) lands somewhere it can
+        // execute (landing re-check: attribute/script-string/inert
+        // element breakout shape), (b) the response is an HTML
+        // document, and (c) it is not a WAF/auth block page.
+        // Verbatim-but-inert / non-HTML / blocked reflections are
+        // recorded with their own status + low confidence and the
+        // fuzzing CONTINUES -- a later payload may break out where
+        // an earlier generic tag could not.
+        let mut inert: Option<(String, String, String)> = None; // status, reason, landing
         if !args.reflect_only {
             let mut tried: Vec<String> = Vec::new();
             'outer: for c in &all_contexts {
@@ -870,22 +1038,130 @@ async fn scan_url(client: &reqwest::Client, raw: &str, args: &ScanArgs) -> UrlRe
                     let encoders: &[&str] = if rotate { payloads::ENCODER_ORDER } else { &["none"] };
                     for enc in encoders {
                         let sent = payloads::encode(enc, &payload);
-                        if let Ok(r) = send_value(client, &base, param, &sent, args).await {
-                            let raw_hit = r.body.contains(&payload);
-                            let sent_hit = (*enc == "none" || *enc == "case_toggle") && r.body.contains(&sent);
-                            if raw_hit || sent_hit {
-                                finding.payload_url = Some(set_param(&base, param, &sent).to_string());
-                                finding.payload = Some(payload.clone());
-                                finding.encoder = Some(enc.to_string());
-                                finding.payload_source = Some(
-                                    if is_custom { "custom" } else { "builtin" }.into());
-                                finding.context = c.to_string();
-                                finding.status = "reflected_unencoded".into();
-                                break 'outer;
-                            }
+                        let Ok(r) = send_value(client, &base, param, &sent, args).await
+                            else { continue };
+                        // Which form reflected? raw payload (server
+                        // decoded the encoding) or the sent form itself
+                        // for none/case-toggle (case-mangled HTML still
+                        // executes; case-mangled JS does not).
+                        let (reflected, is_sent_form) =
+                            if r.body.contains(&payload) {
+                                (payload.clone(), false)
+                            } else if *enc == "case_toggle" && r.body.contains(&sent) {
+                                (sent.clone(), true)
+                            } else {
+                                if finding.reflection_encoding.is_none() {
+                                    let e = context::reflection_encoding(&r.body, &payload);
+                                    if e != "not_reflected" {
+                                        finding.reflection_encoding = Some(e.into());
+                                    }
+                                }
+                                continue;
+                            };
+                        let verdict = context::landing_verdict(
+                            &r.body, &baseline_body, &reflected);
+                        if verdict.occurrences == 0
+                            || verdict.baseline_occurrences == verdict.occurrences {
+                            continue; // static content, not our reflection
                         }
+                        let landing_name = verdict.landing.as_ref()
+                            .map(|l| l.name().to_string())
+                            .unwrap_or_else(|| c.to_string());
+                        // case-mangled JS identifiers do not execute
+                        let case_js_inert = is_sent_form
+                            && matches!(verdict.landing,
+                                Some(context::Landing::ScriptString(_))
+                                | Some(context::Landing::ScriptTemplate)
+                                | Some(context::Landing::ScriptCode))
+                            && !reflected.to_ascii_lowercase().contains("</script");
+                        if !verdict.executable || case_js_inert {
+                            if inert.is_none() {
+                                inert = Some(("reflected_inert".into(),
+                                    if case_js_inert {
+                                        "case-mangled payload in script landing: JS identifiers are case-sensitive".into()
+                                    } else { verdict.reason.clone() },
+                                    landing_name));
+                            }
+                            continue;
+                        }
+                        if !r.is_html() {
+                            if inert.is_none() {
+                                inert = Some(("reflected_non_html".into(),
+                                    format!("payload reflects executable-shaped but Content-Type is {} (not an HTML document)",
+                                        r.content_type()),
+                                    landing_name));
+                            }
+                            continue;
+                        }
+                        if r.is_block_status() {
+                            if inert.is_none() {
+                                inert = Some(("reflected_blocked".into(),
+                                    format!("payload reflected on HTTP {} block/auth page, not the application response", r.code),
+                                    landing_name));
+                            }
+                            continue;
+                        }
+                        // Confirmed: executable landing in an HTML doc.
+                        finding.payload_url = Some(set_param(&base, param, &sent).to_string());
+                        finding.payload = Some(payload.clone());
+                        finding.encoder = Some(enc.to_string());
+                        finding.payload_source = Some(
+                            if is_custom { "custom" } else { "builtin" }.into());
+                        finding.context = c.to_string();
+                        finding.status = "reflected_unencoded".into();
+                        finding.landing_context = Some(landing_name);
+                        finding.reflection_encoding = Some("raw".into());
+                        finding.likely_exploitable = true;
+                        let mut score: i32 = 85;
+                        let mut reasons = vec![verdict.reason.clone()];
+                        if *enc != "none" {
+                            score -= 10;
+                            reasons.push(format!("confirmed via {enc} encoder rotation"));
+                        }
+                        if rep.waf_hint.is_some() {
+                            score -= 5;
+                            reasons.push("WAF hint present".into());
+                        }
+                        if r.csp_blocks_inline() {
+                            score -= 20;
+                            reasons.push("CSP blocks inline script/handlers (execution currently prevented)".into());
+                        }
+                        if r.code >= 400 {
+                            score -= 5;
+                            reasons.push(format!("reflected on HTTP {} response", r.code));
+                        }
+                        if finding.likely_exploitable && args.per_char {
+                            score += 5;
+                            reasons.push("per-char probe: meta-chars survive raw".into());
+                        }
+                        finding.set_confidence(score.clamp(5, 95) as u8, "");
+                        finding.confidence_reasons = reasons;
+                        break 'outer;
                     }
                 }
+            }
+        }
+        if finding.status == "reflection_only" {
+            if let Some((status, reason, landing)) = inert {
+                finding.status = status.clone();
+                finding.landing_context = Some(landing);
+                if finding.reflection_encoding.is_none() {
+                    finding.reflection_encoding = Some("raw".into());
+                }
+                let score = match status.as_str() {
+                    "reflected_non_html" => 25,
+                    "reflected_blocked" => 30,
+                    _ => 15,
+                };
+                finding.set_confidence(score, reason);
+            } else {
+                // Reflection only: score by surviving meta-chars.
+                let score = 10 + (finding.surviving_chars.len() as u8) * 6
+                    + if finding.likely_exploitable { 15 } else { 0 };
+                let enc_note = finding.reflection_encoding.clone()
+                    .map(|e| format!("payload reflection encoding: {e}"))
+                    .unwrap_or_else(|| "marker reflected, no payload confirmed".into());
+                finding.set_confidence(score.min(49), enc_note);
             }
         }
         rep.findings.push(finding);
@@ -897,24 +1173,8 @@ async fn scan_url(client: &reqwest::Client, raw: &str, args: &ScanArgs) -> UrlRe
                 for payload in &set.payloads {
                     let _ = send_value(client, &base, param, payload, args).await;
                 }
-                rep.findings.push(Finding {
-                    url: raw.to_string(),
-                    parameter: param.clone(),
-                    context: ctx.to_string(),
-                    surviving_chars: String::new(),
-                    payload: Some(format!("blind callback -> {cb}")),
-                    status: "blind_injected".into(),
-                    snippet: "watch your callback listener".into(),
-                    payload_url: None,
-                    verified: None,
-                    verify_note: None,
-                    contexts: vec![ctx.to_string()],
-                    encoder: None,
-                    payload_source: None,
-                    char_status: BTreeMap::new(),
-                    likely_exploitable: false,
-                });
             }
+            blind_inject(&mut rep, param, &ctx);
         }
     }
     if args.stored {
@@ -926,11 +1186,30 @@ async fn scan_url(client: &reqwest::Client, raw: &str, args: &ScanArgs) -> UrlRe
     }
     if args.scan_headers {
         for h in ["User-Agent", "Referer", "X-Forwarded-For"] {
-            let marker = payloads::random_marker(10);
-            let reflected = fetch_extra(client, &base, args, &[(h.into(), marker.clone())])
-                .await.map(|r| r.body.contains(&marker)).unwrap_or(false);
+            let marker = format!("xssferret{}", payloads::random_marker(10));
+            // Probe with meta-chars: a bare alphanumeric marker
+            // survives HTML-encoding too, so marker-only reflection
+            // was a false-positive source.
+            let value = payloads::probe_with(&marker);
+            let (reflected, landing, encoding) =
+                match fetch_extra(client, &base, args, &[(h.into(), value)]).await {
+                    Ok(r) => {
+                        let refs = context::analyze(&r.body, &marker);
+                        let raw_chars = refs.iter()
+                            .any(|x| x.surviving_chars.contains(&'<')
+                                && x.surviving_chars.contains(&'>'));
+                        let landing = refs.first()
+                            .map(|x| x.context.to_string());
+                        (raw_chars && r.is_html() && !r.is_block_status(),
+                         landing,
+                         Some(context::reflection_encoding(
+                             &r.body, &format!("{marker}<>")).to_string()))
+                    }
+                    Err(_) => (false, None, None),
+                };
             rep.header_reflections.push(HeaderReflection {
                 header: h.into(), reflected_directly: reflected,
+                landing_context: landing, reflection_encoding: encoding,
             });
         }
     }
@@ -973,36 +1252,57 @@ fn stored_check_url_list(base: &Url, args: &ScanArgs) -> Vec<Url> {
 }
 
 /// Match every probe marker against one fetched check page.
+#[allow(dead_code)]
 fn stored_match_page(base: &Url, check: &Url, body: &str,
                      probes: &[StoredProbe]) -> Vec<Finding> {
+    stored_match_page_resp(base, check, body, true, 200, probes)
+}
+
+/// Stored match with the same accuracy gate as reflected: the
+/// stored payload must land somewhere executable in an HTML
+/// document (a payload stored inside a <textarea>/comment/JSON
+/// listing is inert -> stored_marker_only, low confidence).
+fn stored_match_page_resp(base: &Url, check: &Url, body: &str,
+                          is_html: bool, code: u16,
+                          probes: &[StoredProbe]) -> Vec<Finding> {
     let mut out = Vec::new();
     for probe in probes {
-        let (status, snippet) = if body.contains(&probe.payload) {
-            ("stored_unencoded", snippet_around(body, &probe.marker))
-        } else if body.contains(&probe.marker) {
-            ("stored_marker_only", snippet_around(body, &probe.marker))
-        } else {
+        if !body.contains(&probe.marker) {
             continue;
+        }
+        let verdict = context::landing_verdict(body, "", &probe.payload);
+        let (status, score, reason) = if verdict.executable && is_html
+            && !matches!(code, 401 | 403 | 406 | 429 | 503) {
+            ("stored_unencoded", 90u8, verdict.reason.clone())
+        } else if body.contains(&probe.payload) && !is_html {
+            ("stored_marker_only", 25,
+             "stored payload renders in a non-HTML response".into())
+        } else if body.contains(&probe.payload) {
+            ("stored_marker_only", 20, verdict.reason.clone())
+        } else {
+            ("stored_marker_only", 20,
+             "marker stored but payload encoded/stripped on render".into())
         };
         let contexts: Vec<String> = context::analyze(body, &probe.marker)
             .iter().map(|x| x.context.to_string()).collect();
-        out.push(Finding {
+        let mut f = Finding {
             url: base.to_string(),
             parameter: probe.param.clone(),
             context: contexts.first().cloned().unwrap_or_else(|| "html".into()),
-            surviving_chars: String::new(),
             payload: Some(probe.payload.clone()),
             status: status.into(),
-            snippet,
+            snippet: snippet_around(body, &probe.marker),
             payload_url: Some(check.to_string()),
-            verified: None,
-            verify_note: None,
             contexts,
-            encoder: None,
-            payload_source: None,
-            char_status: BTreeMap::new(),
             likely_exploitable: status == "stored_unencoded",
-        });
+            landing_context: verdict.landing.as_ref().map(|l| l.name().to_string()),
+            reflection_encoding: Some(
+                context::reflection_encoding(body, &probe.payload).into()),
+            occurrences: 1,
+            ..Default::default()
+        };
+        f.set_confidence(score, reason);
+        out.push(f);
     }
     out
 }
@@ -1020,10 +1320,27 @@ async fn stored_check_batch(
 ) -> Vec<Finding> {
     let mut probes: Vec<StoredProbe> = Vec::new();
     for param in params {
-        let marker = format!("xssferretstored{}", payloads::random_marker(8));
-        let payload = format!("{marker}<svg onload=alert('{}')>", verify::VERIFY_MARKER);
-        if send_value(client, base, param, &payload, args).await.is_ok() {
-            probes.push(StoredProbe { param: param.clone(), marker, payload });
+        // Multiple stored shapes: the value may render in HTML, a
+        // quoted attribute, a textarea/title, or a script string on
+        // the listing page -- one HTML-shaped probe misses the
+        // breakout-only contexts (stored FN). Each shape carries
+        // its own marker; dedupe keeps one finding per param+status.
+        let shapes = [
+            "{m}<svg onload=alert('{v}')>",
+            "\">{m}<svg onload=alert('{v}')>",
+            "' >{m}<svg onload=alert('{v}')>",
+            "</textarea>{m}<svg onload=alert('{v}')>",
+            "</title>{m}<svg onload=alert('{v}')>",
+            "</script>{m}<svg onload=alert('{v}')>",
+            "-->{m}<svg onload=alert('{v}')>",
+        ];
+        for shape in shapes {
+            let marker = format!("xssferretstored{}", payloads::random_marker(8));
+            let payload = shape.replace("{m}", &marker)
+                .replace("{v}", verify::VERIFY_MARKER);
+            if send_value(client, base, param, &payload, args).await.is_ok() {
+                probes.push(StoredProbe { param: param.clone(), marker, payload });
+            }
         }
     }
     if probes.is_empty() {
@@ -1045,19 +1362,20 @@ async fn stored_check_batch(
             (client.clone(), args.clone(), sem.clone(), check.clone());
         set.spawn(async move {
             let _permit = sem.acquire_owned().await.ok();
-            let body = fetch(&client, &check, &args).await
-                .map(|r| r.body).unwrap_or_default();
-            (i, check, body)
+            let (body, is_html, code) = fetch(&client, &check, &args).await
+                .map(|r| { let h = r.is_html(); (r.body, h, r.code) })
+                .unwrap_or_default();
+            (i, check, body, is_html, code)
         });
     }
-    let mut pages: Vec<(usize, Url, String)> = Vec::new();
+    let mut pages: Vec<(usize, Url, String, bool, u16)> = Vec::new();
     while let Some(j) = set.join_next().await {
         if let Ok(x) = j { pages.push(x); }
     }
-    pages.sort_by_key(|(i, _, _)| *i);
+    pages.sort_by_key(|(i, _, _, _, _)| *i);
     let mut out = Vec::new();
-    for (_, check, body) in &pages {
-        out.extend(stored_match_page(base, check, body, &probes));
+    for (_, check, body, is_html, code) in &pages {
+        out.extend(stored_match_page_resp(base, check, body, *is_html, *code, &probes));
     }
     out
 }
@@ -1095,9 +1413,10 @@ fn context_priority(c: &Context) -> usize {
         Context::AttributeDouble | Context::AttributeSingle => 2,
         Context::AttributeUnquoted => 3,
         Context::UrlAttribute => 4,
-        Context::Css => 5,
-        Context::Comment => 6,
-        Context::Unknown => 7,
+        Context::Textarea | Context::Title | Context::Xmp => 5,
+        Context::Css => 6,
+        Context::Comment => 7,
+        Context::Unknown => 8,
     }
 }
 
@@ -1179,6 +1498,18 @@ async fn verify_findings(targets: &mut [UrlReport], args: &ScanArgs) {
                 .await;
             f.verified = outcome.verified;
             f.verify_note = Some(outcome.note);
+            match outcome.verified {
+                Some(true) => f.set_confidence(100,
+                    "payload executed in headless Chrome"),
+                Some(false) => {
+                    // Reflected verbatim + executable-shaped, but did
+                    // not execute: not counted as confirmed.
+                    f.set_confidence(10,
+                        "did not execute in headless Chrome -- downgraded, not confirmed");
+                    f.likely_exploitable = false;
+                }
+                None => {}
+            }
         }
     }
     verifier.close().await;
@@ -1217,13 +1548,23 @@ fn print_text(report: &Report, color: bool) -> String {
             s.push_str(&format!("    {} no reflection found\n", paint("1;32", if color { "[✔ OK]" } else { "[OK]" })));
         }
         for f in &t.findings {
-            let vuln = f.status == "reflected_unencoded" || f.status == "stored_unencoded";
+            let vuln = f.is_confirmed_status();
             let mark = if vuln { paint("1;31", if color { "[✖ VULN]" } else { "[VULN]" }) } else { paint("1;36", if color { "[ℹ info]" } else { "[info]" }) };
             s.push_str(&format!(
-                "    {mark} param={} context={} surviving=[{}] status={}\n",
+                "    {mark} param={} context={} surviving=[{}] status={} confidence={} ({}){}\n",
                 paint("1", &f.parameter), f.context, f.surviving_chars,
-                if vuln { paint("1;31", &f.status) } else { paint("36", &f.status) }
+                if vuln { paint("1;31", &f.status) } else { paint("36", &f.status) },
+                f.confidence, f.confidence_level,
+                if f.occurrences > 1 {
+                    format!(" occurrences={}", f.occurrences)
+                } else { String::new() }
             ));
+            if let Some(l) = &f.landing_context {
+                s.push_str(&format!("           landing: {l}\n"));
+            }
+            for r in &f.confidence_reasons {
+                s.push_str(&format!("           {} {}\n", paint("2", "why:"), paint("2", r)));
+            }
             if let Some(p) = &f.payload {
                 s.push_str(&format!("           payload: {}\n", paint("33", p)));
             }
@@ -1368,6 +1709,83 @@ fn output_report(report: &Report, format: &Format, output: &Option<String>) -> R
     Ok(())
 }
 
+/// Dedupe findings across targets: same host+path+param+status is
+/// one issue however many query values / check pages surfaced it.
+/// Keeps the highest-confidence occurrence, counts the rest in
+/// `occurrences`. Returns how many duplicates were removed.
+fn dedupe_findings(targets: &mut [UrlReport]) -> usize {
+    use std::collections::BTreeMap as Map;
+    let mut best: Map<(String, String, String), (usize, usize)> = Map::new();
+    let mut counts: Map<(String, String, String), usize> = Map::new();
+    for (ti, t) in targets.iter().enumerate() {
+        for (fi, f) in t.findings.iter().enumerate() {
+            let key = finding_key(f);
+            *counts.entry(key.clone()).or_default() += 1;
+            match best.get(&key) {
+                None => { best.insert(key, (ti, fi)); }
+                Some(&(bti, bfi)) => {
+                    if f.confidence > targets[bti].findings[bfi].confidence {
+                        best.insert(key, (ti, fi));
+                    }
+                }
+            }
+        }
+    }
+    let keepers: std::collections::BTreeSet<(usize, usize)> =
+        best.values().copied().collect();
+    let mut removed = 0usize;
+    for (ti, t) in targets.iter_mut().enumerate() {
+        let mut kept: Vec<Finding> = Vec::new();
+        for (fi, mut f) in t.findings.drain(..).enumerate() {
+            if keepers.contains(&(ti, fi)) {
+                f.occurrences = counts.get(&finding_key(&f)).copied().unwrap_or(1);
+                kept.push(f);
+            } else {
+                removed += 1;
+            }
+        }
+        t.findings = kept;
+    }
+    removed
+}
+
+fn finding_key(f: &Finding) -> (String, String, String) {
+    let path = Url::parse(&f.url)
+        .map(|u| format!("{}://{}{}", u.scheme(),
+            u.host_str().unwrap_or(""), u.path()))
+        .unwrap_or_else(|_| f.url.clone());
+    (path, f.parameter.clone(), f.status.clone())
+}
+
+fn summarize(targets: &[UrlReport], verify_ran: bool) -> BTreeMap<String, usize> {
+    let mut summary: BTreeMap<String, usize> = BTreeMap::new();
+    summary.insert("targets".into(), targets.len());
+    for t in targets {
+        for f in &t.findings {
+            *summary.entry(f.status.clone()).or_default() += 1;
+            if f.is_confirmed_status() {
+                *summary.entry("confirmed".into()).or_default() += 1;
+                if f.confidence >= 80 {
+                    *summary.entry("high_confidence".into()).or_default() += 1;
+                }
+            }
+            if verify_ran
+                && (f.status == "reflected_unencoded" || f.status == "stored_unencoded") {
+                let key = match f.verified {
+                    Some(true) => "verified",
+                    Some(false) => "not_verified",
+                    None => "verify_skipped",
+                };
+                *summary.entry(key.into()).or_default() += 1;
+            }
+        }
+        *summary.entry("dom_high".into()).or_default() +=
+            t.dom_findings.iter().filter(|d| d.confidence == "high").count();
+        *summary.entry("dom_confirmed".into()).or_default() += t.dom_dynamic_hits.len();
+    }
+    summary
+}
+
 async fn run_scan(client: &reqwest::Client, urls: Vec<String>, args: &ScanArgs,
                   crawl: Option<crawler::CrawlReport>) -> Result<Report> {
     let mut targets: Vec<UrlReport> = Vec::new();
@@ -1398,24 +1816,13 @@ async fn run_scan(client: &reqwest::Client, urls: Vec<String>, args: &ScanArgs,
             targets.push(scan_url(client, u, args).await);
         }
     }
-    if args.verify || args.dynamic_dom {
+    if (args.verify && !args.no_verify) || args.dynamic_dom {
         verify_findings(&mut targets, args).await;
     }
-    let mut summary: BTreeMap<String, usize> = BTreeMap::new();
-    summary.insert("targets".into(), targets.len());
-    for t in &targets {
-        for f in &t.findings {
-            *summary.entry(f.status.clone()).or_default() += 1;
-            if args.verify && (f.status == "reflected_unencoded" || f.status == "stored_unencoded") {
-                let key = match f.verified {
-                    Some(true) => "verified", Some(false) => "not_verified", None => "verify_skipped",
-                };
-                *summary.entry(key.into()).or_default() += 1;
-            }
-        }
-        *summary.entry("dom_high".into()).or_default() +=
-            t.dom_findings.iter().filter(|d| d.confidence == "high").count();
-        *summary.entry("dom_confirmed".into()).or_default() += t.dom_dynamic_hits.len();
+    let duplicates_removed = if args.no_dedupe { 0 } else { dedupe_findings(&mut targets) };
+    let mut summary = summarize(&targets, args.verify && !args.no_verify);
+    if duplicates_removed > 0 {
+        summary.insert("duplicates_removed".into(), duplicates_removed);
     }
     Ok(Report { tool: "xssferret", version: env!("CARGO_PKG_VERSION"),
         targets, summary, crawl, domain: None, remediation: remediation() })
@@ -1732,7 +2139,8 @@ async fn run_domain(args: DomainArgs) -> Result<()> {
         payload: args.payload.clone(), payload_file: args.payload_file.clone(),
         payload_template: args.payload_template.clone(),
         custom_payloads: custom_payloads.clone(),
-        reflect_only: false, verify: args.verify,
+        reflect_only: false, verify: !args.no_verify, no_verify: args.no_verify,
+        no_dedupe: args.no_dedupe,
         chrome_path: args.chrome_path.clone(), verify_timeout: 15,
         cookie: args.cookie.clone(), headers: args.headers.clone(),
         timeout: args.timeout, delay: 0, post: false, json: false,
@@ -1871,7 +2279,7 @@ async fn main() -> Result<()> {
                 url: Some(url.clone()), list: None, param: None, blind: None,
                 blind_inject: false, payload: Vec::new(), payload_file: Vec::new(),
                 payload_template: Vec::new(), custom_payloads: Vec::new(),
-                reflect_only: true, verify: false,
+                reflect_only: true, verify: false, no_verify: true, no_dedupe: false,
                 chrome_path: chrome_path.clone(), verify_timeout: 15,
                 cookie: cookie.clone(), headers: headers.clone(), timeout, delay: 0,
                 post: false, json: false, per_char: false, scan_headers: false,
@@ -1959,6 +2367,9 @@ async fn main() -> Result<()> {
                 "comment" => Context::Comment,
                 "url_attribute" => Context::UrlAttribute,
                 "css_context" => Context::Css,
+                "textarea" => Context::Textarea,
+                "title" => Context::Title,
+                "xmp" => Context::Xmp,
                 _ => Context::Html,
             };
             // Validate crafting inputs up front
