@@ -1,0 +1,921 @@
+//! xss-hunter — Rust XSS scanner combining:
+//!   kxss-style reflection check, context detection, XSStrike/Dalfox-style
+//!   payload fuzzing, blind-XSS callback payloads, DOM sink/source grep,
+//!   JSON + text reporting.
+//!
+//! Authorized testing only. See README.
+
+mod blind;
+mod context;
+mod crawler;
+mod dom;
+mod waf;
+mod payloads;
+mod verify;
+
+use anyhow::{Context as _, Result};
+use clap::{Parser, Subcommand, ValueEnum};
+use context::Context;
+use serde::Serialize;
+use std::collections::BTreeMap;
+use std::time::Duration;
+use url::Url;
+
+#[derive(Parser)]
+#[command(name = "xss-hunter", version, about = "Rust XSS scanner (authorized testing only)")]
+struct Cli {
+    #[command(subcommand)]
+    cmd: Cmd,
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    /// Scan one URL (its query parameters), or many from --list / stdin
+    Scan(ScanArgs),
+    /// Same-origin crawl: links, forms, robots/sitemap seeds, JS endpoints
+    Crawl {
+        url: String,
+        #[arg(long, default_value_t = 40)]
+        max_pages: usize,
+        #[arg(long)] cookie: Option<String>,
+        #[arg(long = "header")] headers: Vec<String>,
+        #[arg(long, default_value_t = 10)] timeout: u64,
+        #[arg(long, value_enum, default_value_t = Format::Text)] format: Format,
+        #[arg(long)] output: Option<String>,
+    },
+    /// DOM XSS scan: cross-line taint + postMessage; --dynamic = instrumented browser canary
+    Dom {
+        url: String,
+        #[arg(long)] dynamic: bool,
+        #[arg(long)] chrome_path: Option<String>,
+        #[arg(long)] cookie: Option<String>,
+        #[arg(long = "header")] headers: Vec<String>,
+        #[arg(long, default_value_t = 10)] timeout: u64,
+        #[arg(long, value_enum, default_value_t = Format::Text)] format: Format,
+        #[arg(long)] output: Option<String>,
+    },
+    /// Generate blind XSS payloads (tokenised, polyglot + DOM-snapshot)
+    Blind {
+        #[arg(long)] callback: String,
+        #[arg(long, default_value = "field")] label: String,
+    },
+    /// Run the self-hosted blind-XSS callback collector
+    Listen {
+        #[arg(long, default_value = "0.0.0.0")] host: String,
+        #[arg(long, default_value_t = 8000)] port: u16,
+    },
+    /// Crawl, then scan every discovered param'd URL + DOM scan
+    Full {
+        url: String,
+        #[arg(long, default_value_t = 40)] max_pages: usize,
+        #[arg(long, default_value_t = 15)] max_scan_targets: usize,
+        #[command(flatten)] scan: ScanArgs,
+    },
+    /// Print generated payloads without sending anything
+    Payloads {
+        /// html | attribute_double | attribute_single | attribute_unquoted | script | comment | url_attribute
+        #[arg(long, default_value = "html")]
+        context: String,
+        /// Blind callback URL, e.g. https://your-id.xss.ht
+        #[arg(long)]
+        blind: Option<String>,
+    },
+}
+
+#[derive(Clone, ValueEnum)]
+enum Format {
+    Text,
+    Json,
+    Html,
+}
+
+#[derive(clap::Args, Clone)]
+struct ScanArgs {
+    /// Target URL with query params, e.g. "https://target/search?q=test"
+    url: Option<String>,
+    /// File with one URL per line (or "-" for stdin)
+    #[arg(long)]
+    list: Option<String>,
+    /// Only test this parameter (default: every query parameter)
+    #[arg(long)]
+    param: Option<String>,
+    /// Blind XSS callback URL (payloads are generated; add --blind-inject to send them)
+    #[arg(long)]
+    blind: Option<String>,
+    /// Actually inject blind payloads (they fire later, e.g. in an admin panel)
+    #[arg(long)]
+    blind_inject: bool,
+    /// Skip payload fuzzing, reflection + DOM grep only (fast triage)
+    #[arg(long)]
+    reflect_only: bool,
+    /// Verify reflected_unencoded findings in headless Chrome: load the
+    /// payload URL and check the alert actually executes (verified=true/false)
+    #[arg(long)]
+    verify: bool,
+    /// Path to Chrome/Chromium binary for --verify
+    /// (default: $CHROME_PATH / $CHROME, then common install paths / PATH)
+    #[arg(long)]
+    chrome_path: Option<String>,
+    /// Per-finding browser verification timeout in seconds
+    #[arg(long, default_value_t = 15)]
+    verify_timeout: u64,
+    /// Cookie header value
+    #[arg(long)]
+    cookie: Option<String>,
+    /// Extra header "Name: value" (repeatable)
+    #[arg(long = "header")]
+    headers: Vec<String>,
+    /// Per-request timeout in seconds
+    #[arg(long, default_value_t = 10)]
+    timeout: u64,
+    /// Delay between requests in ms (be polite / avoid rate limits)
+    #[arg(long, default_value_t = 0)]
+    delay: u64,
+    /// Test params as POST form fields instead of GET query string
+    #[arg(long)] post: bool,
+    /// With --post, send JSON body instead of form encoding
+    #[arg(long)] json: bool,
+    /// True kxss per-char probe: classify each meta-char raw/entity/url/stripped
+    #[arg(long)] per_char: bool,
+    /// Also check User-Agent/Referer/X-Forwarded-For reflection
+    #[arg(long)] scan_headers: bool,
+    /// Rotate payload encoders (entity/url/case/unicode/double-url/null) if raw fails
+    #[arg(long)] encoders: bool,
+    /// Dynamic DOM scan in headless Chrome (instrumented sinks + canary)
+    #[arg(long)] dynamic_dom: bool,
+    /// Concurrent target scans (for --list)
+    #[arg(long, default_value_t = 1)] threads: usize,
+    #[arg(long, value_enum, default_value_t = Format::Text)]
+    format: Format,
+    /// Write report to this file instead of stdout
+    #[arg(long)]
+    output: Option<String>,
+}
+
+#[derive(Serialize, Default)]
+struct Finding {
+    url: String,
+    parameter: String,
+    context: String,
+    surviving_chars: String,
+    payload: Option<String>,
+    /// reflected_unencoded | reflection_only | blind_injected
+    status: String,
+    snippet: String,
+    /// Full URL with the confirmed payload injected (reflected_unencoded only)
+    payload_url: Option<String>,
+    /// Headless-browser verification: true = payload executed,
+    /// false = loaded but did not execute, null = not verified / skipped
+    verified: Option<bool>,
+    verify_note: Option<String>,
+    /// Every context the marker landed in (priority order)
+    contexts: Vec<String>,
+    /// Encoder that confirmed the payload (none/html_entity_numeric/...)
+    encoder: Option<String>,
+    /// Per-char survival classification (--per-char)
+    char_status: BTreeMap<String, String>,
+    likely_exploitable: bool,
+}
+
+#[derive(Serialize, Default, Clone)]
+struct HeaderReflection { header: String, reflected_directly: bool }
+
+#[derive(Serialize, Default)]
+struct UrlReport {
+    url: String,
+    status_code: Option<u16>,
+    findings: Vec<Finding>,
+    dom_hits: Vec<dom::DomHit>,
+    blind_payloads: Vec<String>,
+    error: Option<String>,
+    waf_hint: Option<String>,
+    dom_findings: Vec<dom::DomFinding>,
+    header_reflections: Vec<HeaderReflection>,
+    dom_dynamic_hits: Vec<verify::DomDynamicHit>,
+}
+
+#[derive(Serialize)]
+struct Report {
+    tool: &'static str,
+    version: &'static str,
+    targets: Vec<UrlReport>,
+    summary: BTreeMap<String, usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    crawl: Option<crawler::CrawlReport>,
+    remediation: BTreeMap<String, String>,
+}
+
+fn remediation() -> BTreeMap<String, String> {
+    [
+        ("reflection", "Context-aware output encoding (HTML-entity for body/attributes, JS-string escape for script contexts) plus a strict Content-Security-Policy. Never rely on a blocklist alone."),
+        ("dom", "Avoid innerHTML/document.write/eval with values from location, postMessage or document.referrer. Use textContent/createElement, or DOMPurify if HTML rendering is required."),
+        ("postmessage", "Validate event.origin against an explicit allow-list before trusting event.data; never use '*' as targetOrigin."),
+        ("blind", "Encode on output wherever the value is later rendered (admin panels, log viewers) -- no immediate response does not mean safe downstream."),
+    ].iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
+}
+
+fn set_param(base: &Url, name: &str, value: &str) -> Url {
+    let mut u = base.clone();
+    let pairs: Vec<(String, String)> = base
+        .query_pairs()
+        .map(|(k, v)| {
+            if k == name {
+                (k.into_owned(), value.to_string())
+            } else {
+                (k.into_owned(), v.into_owned())
+            }
+        })
+        .collect();
+    u.query_pairs_mut().clear().extend_pairs(pairs);
+    u
+}
+
+struct Resp { code: u16, body: String, headers: Vec<(String, String)> }
+
+async fn fetch(
+    client: &reqwest::Client,
+    url: &Url,
+    args: &ScanArgs,
+) -> Result<Resp> {
+    fetch_extra(client, url, args, &[]).await
+}
+
+async fn fetch_extra(
+    client: &reqwest::Client,
+    url: &Url,
+    args: &ScanArgs,
+    extra: &[(String, String)],
+) -> Result<Resp> {
+    let mut req = client.get(url.clone());
+    if let Some(c) = &args.cookie { req = req.header("Cookie", c); }
+    for h in &args.headers {
+        if let Some((k, v)) = h.split_once(':') { req = req.header(k.trim(), v.trim()); }
+    }
+    for (k, v) in extra { req = req.header(k, v); }
+    let resp = req.send().await.context("request failed")?;
+    let code = resp.status().as_u16();
+    let headers = resp.headers().iter()
+        .map(|(k, v)| (k.to_string(), v.to_str().unwrap_or("").to_string())).collect();
+    let body = resp.text().await.unwrap_or_default();
+    if args.delay > 0 { tokio::time::sleep(Duration::from_millis(args.delay)).await; }
+    Ok(Resp { code, body, headers })
+}
+
+fn pct(s: &str) -> String {
+    s.bytes().map(|b| match b {
+        b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => (b as char).to_string(),
+        _ => format!("%{b:02X}"),
+    }).collect()
+}
+
+/// Send one injected value: GET query, POST form, or POST JSON (--post/--json).
+async fn send_value(
+    client: &reqwest::Client, base: &Url, param: &str, value: &str, args: &ScanArgs,
+) -> Result<Resp> {
+    if !args.post {
+        return fetch(client, &set_param(base, param, value), args).await;
+    }
+    let mut pairs: Vec<(String, String)> = base.query_pairs()
+        .map(|(k, v)| (k.into_owned(), v.into_owned())).collect();
+    if let Some(p) = pairs.iter_mut().find(|(k, _)| k == param) {
+        p.1 = value.to_string();
+    } else {
+        pairs.push((param.to_string(), value.to_string()));
+    }
+    let mut req = client.post(base.clone());
+    if let Some(c) = &args.cookie { req = req.header("Cookie", c); }
+    for h in &args.headers {
+        if let Some((k, v)) = h.split_once(':') { req = req.header(k.trim(), v.trim()); }
+    }
+    req = if args.json {
+        let obj: serde_json::Map<String, serde_json::Value> = pairs.into_iter()
+            .map(|(k, v)| (k, serde_json::Value::String(v))).collect();
+        req.header("Content-Type", "application/json")
+            .body(serde_json::Value::Object(obj).to_string())
+    } else {
+        req.header("Content-Type", "application/x-www-form-urlencoded")
+            .body(pairs.iter().map(|(k, v)| format!("{}={}", pct(k), pct(v))).collect::<Vec<_>>().join("&"))
+    };
+    let resp = req.send().await.context("request failed")?;
+    let code = resp.status().as_u16();
+    let headers = resp.headers().iter()
+        .map(|(k, v)| (k.to_string(), v.to_str().unwrap_or("").to_string())).collect();
+    let body = resp.text().await.unwrap_or_default();
+    if args.delay > 0 { tokio::time::sleep(Duration::from_millis(args.delay)).await; }
+    Ok(Resp { code, body, headers })
+}
+
+/// True kxss per-char survival classification.
+async fn probe_char_status(
+    client: &reqwest::Client, base: &Url, param: &str, args: &ScanArgs,
+) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    for ch in payloads::PROBE_CHARS {
+        let (m1, m2) = (payloads::random_marker(6), payloads::random_marker(6));
+        let value = format!("{m1}{ch}{m2}");
+        let status = match send_value(client, base, param, &value, args).await {
+            Ok(r) => {
+                if !r.body.contains(&m1) || !r.body.contains(&m2) {
+                    "param_not_reflected".to_string()
+                } else if let Some(start) = r.body.find(&m1).map(|i| i + m1.len()) {
+                    match r.body[start..].find(&m2) {
+                        Some(end) => {
+                            let landed = &r.body[start..start + end];
+                            if landed == ch.to_string() { "raw".into() }
+                            else if landed.is_empty() { "stripped".into() }
+                            else if landed.starts_with('&') && landed.ends_with(';') { "entity_encoded".into() }
+                            else if landed.contains('%') { "url_encoded".into() }
+                            else { format!("transformed:{landed}") }
+                        }
+                        None => "ambiguous".into(),
+                    }
+                } else { "ambiguous".into() }
+            }
+            Err(e) => format!("error:{e}"),
+        };
+        out.insert(ch.to_string(), status);
+    }
+    out
+}
+
+async fn scan_url(client: &reqwest::Client, raw: &str, args: &ScanArgs) -> UrlReport {
+    let mut rep = UrlReport {
+        url: raw.to_string(),
+        ..Default::default()
+    };
+    let base = match Url::parse(raw) {
+        Ok(u) => u,
+        Err(e) => {
+            rep.error = Some(format!("bad URL: {e}"));
+            return rep;
+        }
+    };
+    if let Some(cb) = &args.blind {
+        rep.blind_payloads = payloads::blind(cb);
+    }
+
+    // Baseline fetch for DOM sink/source grep
+    match fetch(client, &base, args).await {
+        Ok(r) => {
+            rep.status_code = Some(r.code);
+            rep.waf_hint = waf::detect(&r.headers, &r.body, r.code);
+            rep.dom_hits = dom::grep(&r.body);
+            rep.dom_findings = dom::static_scan_body(&r.body);
+            // external same-origin scripts: cross-line taint too
+            let mut fetched = 0;
+            for (_o, code, src) in dom::extract_scripts(&r.body) {
+                if code.is_none() && fetched < 10 {
+                    if let Some(src) = src {
+                        if let Ok(abs) = base.join(&src) {
+                            if abs.host_str() == base.host_str() {
+                                if let Ok(js) = fetch(client, &abs, args).await {
+                                    rep.dom_findings.extend(dom::taint_track(abs.as_str(), &js.body));
+                                    fetched += 1;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Err(e) => {
+            rep.error = Some(format!("{e:#}"));
+            return rep;
+        }
+    }
+
+    let params: Vec<String> = {
+        let mut seen = Vec::new();
+        for (k, _) in base.query_pairs() {
+            let k = k.into_owned();
+            if !seen.contains(&k) {
+                seen.push(k);
+            }
+        }
+        match &args.param {
+            Some(p) => vec![p.clone()],
+            None => seen,
+        }
+    };
+    if params.is_empty() {
+        rep.error = Some("no query parameters to test (add ?q=test or --param)".into());
+        return rep;
+    }
+
+    for param in &params {
+        // 1) Reflection check (kxss-style probe)
+        let body = match send_value(client, &base, param, &payloads::probe(), args).await {
+            Ok(r) => r.body,
+            Err(_) => continue,
+        };
+        let reflections = context::analyze(&body, payloads::MARKER);
+        if reflections.is_empty() {
+            continue; // not reflected at all
+        }
+        // Use the most dangerous context seen for this parameter
+        let best = reflections
+            .iter()
+            .min_by_key(|r| context_priority(&r.context))
+            .unwrap();
+        let ctx = best.context.clone();
+        let surviving: String = best.surviving_chars.iter().collect();
+        let snippet = best.snippet.clone();
+        let mut all_contexts: Vec<Context> = Vec::new();
+        for r in &reflections {
+            if !all_contexts.contains(&r.context) { all_contexts.push(r.context.clone()); }
+        }
+        all_contexts.sort_by_key(|c| context_priority(c));
+
+        let mut finding = Finding {
+            url: raw.to_string(),
+            parameter: param.clone(),
+            context: ctx.to_string(),
+            surviving_chars: surviving,
+            payload: None,
+            status: "reflection_only".into(),
+            snippet: snippet.clone(),
+            payload_url: None,
+            verified: None,
+            verify_note: None,
+            contexts: all_contexts.iter().map(|c| c.to_string()).collect(),
+            encoder: None,
+            char_status: BTreeMap::new(),
+            likely_exploitable: false,
+        };
+        if args.per_char {
+            finding.char_status = probe_char_status(client, &base, param, args).await;
+            finding.likely_exploitable = finding.char_status.iter()
+                .any(|(c, st)| st == "raw" && "<>\"'`".contains(c.as_str()));
+        }
+
+        // 2) Payload fuzzing across every context; encoder rotation optional.
+        // Confirmed only if the raw payload reflects verbatim (server decoded
+        // the encoding) or the sent payload itself reflects for none/case.
+        if !args.reflect_only {
+            let mut tried: Vec<String> = Vec::new();
+            'outer: for c in &all_contexts {
+                for payload in payloads::for_context(c) {
+                    if tried.contains(&payload) { continue; }
+                    tried.push(payload.clone());
+                    let encoders: &[&str] = if args.encoders { payloads::ENCODER_ORDER } else { &["none"] };
+                    for enc in encoders {
+                        let sent = payloads::encode(enc, &payload);
+                        if let Ok(r) = send_value(client, &base, param, &sent, args).await {
+                            let raw_hit = r.body.contains(&payload);
+                            let sent_hit = (*enc == "none" || *enc == "case_toggle") && r.body.contains(&sent);
+                            if raw_hit || sent_hit {
+                                finding.payload_url = Some(set_param(&base, param, &sent).to_string());
+                                finding.payload = Some(payload.clone());
+                                finding.encoder = Some(enc.to_string());
+                                finding.context = c.to_string();
+                                finding.status = "reflected_unencoded".into();
+                                break 'outer;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        rep.findings.push(finding);
+
+        // 3) Blind payloads (opt-in injection)
+        if args.blind_inject {
+            if let Some(cb) = &args.blind {
+                let set = blind::generate(cb, param);
+                for payload in &set.payloads {
+                    let _ = send_value(client, &base, param, payload, args).await;
+                }
+                rep.findings.push(Finding {
+                    url: raw.to_string(),
+                    parameter: param.clone(),
+                    context: ctx.to_string(),
+                    surviving_chars: String::new(),
+                    payload: Some(format!("blind callback -> {cb}")),
+                    status: "blind_injected".into(),
+                    snippet: "watch your callback listener".into(),
+                    payload_url: None,
+                    verified: None,
+                    verify_note: None,
+                    contexts: vec![ctx.to_string()],
+                    encoder: None,
+                    char_status: BTreeMap::new(),
+                    likely_exploitable: false,
+                });
+            }
+        }
+    }
+    if args.scan_headers {
+        for h in ["User-Agent", "Referer", "X-Forwarded-For"] {
+            let marker = payloads::random_marker(10);
+            let reflected = fetch_extra(client, &base, args, &[(h.into(), marker.clone())])
+                .await.map(|r| r.body.contains(&marker)).unwrap_or(false);
+            rep.header_reflections.push(HeaderReflection {
+                header: h.into(), reflected_directly: reflected,
+            });
+        }
+    }
+    rep
+}
+
+fn context_priority(c: &Context) -> usize {
+    match c {
+        Context::Script => 0,
+        Context::Html => 1,
+        Context::AttributeDouble | Context::AttributeSingle => 2,
+        Context::AttributeUnquoted => 3,
+        Context::UrlAttribute => 4,
+        Context::Css => 5,
+        Context::Comment => 6,
+        Context::Unknown => 7,
+    }
+}
+
+/// Headless-browser verification pass over reflected_unencoded findings.
+/// Graceful: no Chrome / launch failure => findings stay verified=null
+/// with an explanatory note, scan results are still reported.
+async fn verify_findings(targets: &mut [UrlReport], args: &ScanArgs) {
+    let has_candidates = targets.iter().any(|t| {
+        t.findings
+            .iter()
+            .any(|f| f.status == "reflected_unencoded" && f.payload.is_some())
+    });
+    if !has_candidates && !args.dynamic_dom {
+        return;
+    }
+    let timeout = Duration::from_secs(args.verify_timeout);
+    let verifier = match verify::Verifier::launch(args.chrome_path.as_deref(), timeout).await {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("warning: --verify skipped: {e}");
+            for t in targets.iter_mut() {
+                for f in t.findings.iter_mut() {
+                    if f.status == "reflected_unencoded" {
+                        f.verified = None;
+                        f.verify_note = Some(format!("skipped: {e}"));
+                    }
+                }
+            }
+            return;
+        }
+    };
+    eprintln!(
+        "verifying findings in headless Chrome ({})...",
+        verifier.chrome_path.display()
+    );
+    if args.dynamic_dom {
+        for t in targets.iter_mut() {
+            match verifier.dynamic_dom_scan(&t.url, timeout).await {
+                Ok(hits) => t.dom_dynamic_hits = hits,
+                Err(e) => eprintln!("warning: dynamic DOM scan skipped for {}: {e}", t.url),
+            }
+        }
+    }
+    for t in targets.iter_mut() {
+        for f in t.findings.iter_mut() {
+            if f.status != "reflected_unencoded" {
+                continue;
+            }
+            let (Some(payload), Ok(base)) = (&f.payload, Url::parse(&f.url)) else {
+                f.verify_note = Some("skipped: no payload URL".into());
+                continue;
+            };
+            let vpayload = verify::verification_payload(payload);
+            let vurl = set_param(&base, &f.parameter, &vpayload);
+            let outcome = verifier
+                .verify_url(
+                    vurl.as_str(),
+                    args.cookie.as_deref(),
+                    &args.headers,
+                    timeout,
+                )
+                .await;
+            f.verified = outcome.verified;
+            f.verify_note = Some(outcome.note);
+        }
+    }
+    verifier.close().await;
+}
+
+fn print_text(report: &Report) -> String {
+    let mut s = String::new();
+    s.push_str(&format!("xss-hunter v{}\n", report.version));
+    for t in &report.targets {
+        s.push_str(&format!("\n[*] {} (HTTP {})\n", t.url, t.status_code.map(|c| c.to_string()).unwrap_or_else(|| "-".into())));
+        if let Some(w) = &t.waf_hint {
+            s.push_str(&format!("    WAF hint: {w} (expect filtering; try --encoders)\n"));
+        }
+        if let Some(e) = &t.error {
+            s.push_str(&format!("    ! {e}\n"));
+        }
+        if t.findings.is_empty() && t.error.is_none() {
+            s.push_str("    no reflection found\n");
+        }
+        for f in &t.findings {
+            let mark = if f.status == "reflected_unencoded" { "[VULN]" } else { "[info]" };
+            s.push_str(&format!(
+                "    {mark} param={} context={} surviving=[{}] status={}\n",
+                f.parameter, f.context, f.surviving_chars, f.status
+            ));
+            if let Some(p) = &f.payload {
+                s.push_str(&format!("           payload: {p}\n"));
+            }
+            if f.contexts.len() > 1 {
+                s.push_str(&format!("           contexts: {}\n", f.contexts.join(", ")));
+            }
+            if let Some(enc) = &f.encoder {
+                if enc != "none" { s.push_str(&format!("           encoder: {enc}\n")); }
+            }
+            if !f.char_status.is_empty() {
+                let cs: Vec<String> = f.char_status.iter().map(|(c, st)| format!("{c}:{st}")).collect();
+                s.push_str(&format!("           char survival: {}{}\n", cs.join(" "),
+                    if f.likely_exploitable { "  <- LIKELY EXPLOITABLE" } else { "" }));
+            }
+            match f.verified {
+                Some(true) => s.push_str("           verified: true (executed in headless Chrome)\n"),
+                Some(false) => s.push_str("           verified: false (did not execute in headless Chrome)\n"),
+                None => {
+                    if let Some(note) = &f.verify_note {
+                        s.push_str(&format!("           verified: skipped ({note})\n"));
+                    }
+                }
+            }
+            s.push_str(&format!("           ...{}...\n", f.snippet));
+        }
+        let sinks: Vec<_> = t.dom_hits.iter().filter(|h| h.kind == "sink").collect();
+        let sources: Vec<_> = t.dom_hits.iter().filter(|h| h.kind == "source").collect();
+        if !sinks.is_empty() || !sources.is_empty() {
+            s.push_str(&format!(
+                "    DOM grep: {} sink pattern(s), {} source pattern(s) — triage manually\n",
+                sinks.len(),
+                sources.len()
+            ));
+            for h in sinks.iter().chain(sources.iter()) {
+                s.push_str(&format!("      {} {} x{}\n", h.kind, h.pattern, h.count));
+            }
+        }
+        for d in t.dom_findings.iter().filter(|d| d.confidence == "high") {
+            s.push_str(&format!("    [DOM-HIGH] {}:{} {} -- {}\n", d.script, d.line, d.code, d.reason));
+        }
+        for h in &t.dom_dynamic_hits {
+            s.push_str(&format!("    [DOM-CONFIRMED] canary reached {} via {}: {}\n", h.sink, h.entry_point, h.snippet));
+        }
+        for h in &t.header_reflections {
+            s.push_str(&format!("    header {}: reflected_directly={}\n", h.header, h.reflected_directly));
+        }
+        if !t.blind_payloads.is_empty() {
+            s.push_str("    blind payloads generated (see JSON report / payloads command)\n");
+        }
+    }
+    s.push_str("\nSummary:");
+    for (k, v) in &report.summary {
+        s.push_str(&format!(" {k}={v}"));
+    }
+    s.push('\n');
+    s
+}
+
+
+fn esc(s: &str) -> String {
+    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
+}
+
+fn html_report(report: &Report) -> String {
+    let mut b = String::new();
+    b.push_str("<!DOCTYPE html><html><head><meta charset=\"utf-8\"><title>xss-hunter Report</title>");
+    b.push_str("<style>body{font-family:system-ui,sans-serif;max-width:1100px;margin:2rem auto;padding:0 1rem;background:#0b0f14;color:#e6edf3}h1,h2{color:#58a6ff}table{border-collapse:collapse;width:100%;margin-bottom:1.2rem}th,td{border:1px solid #30363d;padding:6px 10px;font-size:13px;text-align:left;vertical-align:top}th{background:#161b22}.high{color:#ff7b72;font-weight:bold}code{background:#161b22;padding:2px 4px;border-radius:4px}.remediation{background:#141a21;border-left:3px solid #58a6ff;padding:.6rem 1rem;margin-bottom:1.5rem;font-size:13px}</style></head><body>");
+    b.push_str(&format!("<h1>xss-hunter v{} Report</h1>", report.version));
+    if let Some(c) = &report.crawl {
+        b.push_str(&format!("<h2>Crawl</h2><p>{} pages, {} forms, {} JS-mined endpoints.</p>",
+            c.pages_visited.len(), c.forms_found.len(), c.js_endpoints.len()));
+        if !c.js_endpoints.is_empty() {
+            b.push_str("<ul>");
+            for e in &c.js_endpoints { b.push_str(&format!("<li><code>{}</code></li>", esc(e))); }
+            b.push_str("</ul>");
+        }
+    }
+    for t in &report.targets {
+        b.push_str(&format!("<h2>{}</h2>", esc(&t.url)));
+        if let Some(w) = &t.waf_hint { b.push_str(&format!("<p>WAF hint: <strong>{}</strong></p>", esc(w))); }
+        if !t.findings.is_empty() {
+            b.push_str("<table><tr><th>param</th><th>context(s)</th><th>status</th><th>payload</th><th>encoder</th><th>verified</th></tr>");
+            for f in &t.findings {
+                b.push_str(&format!("<tr><td>{}</td><td>{}</td><td>{}</td><td><code>{}</code></td><td>{}</td><td>{}</td></tr>",
+                    esc(&f.parameter), esc(&f.contexts.join(", ")), esc(&f.status),
+                    esc(f.payload.as_deref().unwrap_or("-")), esc(f.encoder.as_deref().unwrap_or("-")),
+                    f.verified.map(|v| v.to_string()).unwrap_or_else(|| "-".into())));
+            }
+            b.push_str("</table>");
+        }
+        let high: Vec<_> = t.dom_findings.iter().filter(|d| d.confidence == "high").collect();
+        if !high.is_empty() || !t.dom_dynamic_hits.is_empty() {
+            b.push_str("<h3>DOM XSS</h3><table><tr><th>script</th><th>line</th><th>code</th><th>reason</th></tr>");
+            for d in high {
+                b.push_str(&format!("<tr><td>{}</td><td>{}</td><td><code>{}</code></td><td class=\"high\">{}</td></tr>",
+                    esc(&d.script), d.line, esc(&d.code), esc(&d.reason)));
+            }
+            for h in &t.dom_dynamic_hits {
+                b.push_str(&format!("<tr><td>dynamic</td><td>-</td><td><code>{}</code></td><td class=\"high\">canary reached {} via {}</td></tr>",
+                    esc(&h.snippet), esc(&h.sink), esc(&h.entry_point)));
+            }
+            b.push_str("</table>");
+        }
+    }
+    b.push_str("<h2>Remediation</h2>");
+    for (k, v) in &report.remediation {
+        b.push_str(&format!("<div class=\"remediation\"><strong>{}:</strong> {}</div>", esc(k), esc(v)));
+    }
+    b.push_str("</body></html>");
+    b
+}
+
+fn output_report(report: &Report, format: &Format, output: &Option<String>) -> Result<()> {
+    let out = match format {
+        Format::Json => serde_json::to_string_pretty(report)?,
+        Format::Text => print_text(report),
+        Format::Html => html_report(report),
+    };
+    match output {
+        Some(path) => { std::fs::write(path, &out)?; eprintln!("report written to {path}"); }
+        None => println!("{out}"),
+    }
+    Ok(())
+}
+
+async fn run_scan(client: &reqwest::Client, urls: Vec<String>, args: &ScanArgs,
+                  crawl: Option<crawler::CrawlReport>) -> Result<Report> {
+    let mut targets: Vec<UrlReport> = Vec::new();
+    if args.threads > 1 && urls.len() > 1 {
+        let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(args.threads));
+        let mut set = tokio::task::JoinSet::new();
+        for (i, u) in urls.iter().enumerate() {
+            let (client, args, sem, u) = (client.clone(), args.clone(), sem.clone(), u.clone());
+            set.spawn(async move {
+                let _permit = sem.acquire_owned().await.ok();
+                (i, scan_url(&client, &u, &args).await)
+            });
+        }
+        let mut indexed: Vec<(usize, UrlReport)> = Vec::new();
+        while let Some(j) = set.join_next().await {
+            if let Ok(x) = j { indexed.push(x); }
+        }
+        indexed.sort_by_key(|(i, _)| *i);
+        targets = indexed.into_iter().map(|(_, t)| t).collect();
+    } else {
+        for u in &urls { targets.push(scan_url(client, u, args).await); }
+    }
+    if args.verify || args.dynamic_dom {
+        verify_findings(&mut targets, args).await;
+    }
+    let mut summary: BTreeMap<String, usize> = BTreeMap::new();
+    summary.insert("targets".into(), targets.len());
+    for t in &targets {
+        for f in &t.findings {
+            *summary.entry(f.status.clone()).or_default() += 1;
+            if args.verify && f.status == "reflected_unencoded" {
+                let key = match f.verified {
+                    Some(true) => "verified", Some(false) => "not_verified", None => "verify_skipped",
+                };
+                *summary.entry(key.into()).or_default() += 1;
+            }
+        }
+        *summary.entry("dom_high".into()).or_default() +=
+            t.dom_findings.iter().filter(|d| d.confidence == "high").count();
+        *summary.entry("dom_confirmed".into()).or_default() += t.dom_dynamic_hits.len();
+    }
+    Ok(Report { tool: "xss-hunter", version: env!("CARGO_PKG_VERSION"),
+        targets, summary, crawl, remediation: remediation() })
+}
+
+fn make_client(timeout: u64) -> Result<reqwest::Client> {
+    Ok(reqwest::Client::builder()
+        .timeout(Duration::from_secs(timeout))
+        .user_agent("xss-hunter (authorized testing)")
+        .build()?)
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    let cli = Cli::parse();
+    match cli.cmd {
+        Cmd::Crawl { url, max_pages, cookie, headers, timeout, format, output } => {
+            let client = make_client(timeout)?;
+            let start = Url::parse(&url).context("bad URL")?;
+            let fetcher = crawler::Fetcher { client: &client, cookie: cookie.as_deref(), headers: &headers };
+            let crawl = crawler::crawl(&fetcher, &start, max_pages).await;
+            match format {
+                Format::Json => {
+                    let out = serde_json::to_string_pretty(&crawl)?;
+                    match &output { Some(p) => std::fs::write(p, out)?, None => println!("{out}") }
+                }
+                _ => {
+                    println!("[+] {} pages, {} forms, {} JS-mined endpoints",
+                        crawl.pages_visited.len(), crawl.forms_found.len(), crawl.js_endpoints.len());
+                    for f in &crawl.forms_found {
+                        println!("    form -> {}  fields={:?}", f.action, f.fields);
+                    }
+                    for e in crawl.js_endpoints.iter().take(30) {
+                        println!("    js endpoint -> {e}");
+                    }
+                    for u in &crawl.in_scope_urls { println!("    {u}"); }
+                }
+            }
+            Ok(())
+        }
+        Cmd::Dom { url, dynamic, chrome_path, cookie, headers, timeout, format, output } => {
+            let client = make_client(timeout)?;
+            let mut args = ScanArgs {
+                url: Some(url.clone()), list: None, param: None, blind: None,
+                blind_inject: false, reflect_only: true, verify: false,
+                chrome_path: chrome_path.clone(), verify_timeout: 15,
+                cookie: cookie.clone(), headers: headers.clone(), timeout, delay: 0,
+                post: false, json: false, per_char: false, scan_headers: false,
+                encoders: false, dynamic_dom: dynamic, threads: 1,
+                format: format.clone(), output: output.clone(),
+            };
+            let _ = &mut args;
+            let mut rep = scan_url(&client, &url, &args).await;
+            rep.error = None; // dom scan doesn't need params
+            rep.findings.clear();
+            let mut targets = vec![rep];
+            if dynamic { verify_findings(&mut targets, &args).await; }
+            let report = Report { tool: "xss-hunter", version: env!("CARGO_PKG_VERSION"),
+                summary: BTreeMap::from([("targets".into(), 1)]),
+                targets, crawl: None, remediation: remediation() };
+            output_report(&report, &format, &output)
+        }
+        Cmd::Blind { callback, label } => {
+            let set = blind::generate(&callback, &label);
+            println!("[+] token: {} (saved to {} for hit lookup)", set.token, set.token_db);
+            for p in &set.payloads { println!("    {p}"); }
+            println!("[+] also try placing payloads in headers: {:?}", set.also_try_in_headers);
+            Ok(())
+        }
+        Cmd::Listen { host, port } => blind::listen(&host, port).await,
+        Cmd::Full { url, max_pages, max_scan_targets, scan } => {
+            let client = make_client(scan.timeout)?;
+            let start = Url::parse(&url).context("bad URL")?;
+            println!("=== [1/2] crawl ===");
+            let fetcher = crawler::Fetcher { client: &client, cookie: scan.cookie.as_deref(), headers: &scan.headers };
+            let crawl = crawler::crawl(&fetcher, &start, max_pages).await;
+            println!("[+] {} pages, {} forms, {} JS endpoints",
+                crawl.pages_visited.len(), crawl.forms_found.len(), crawl.js_endpoints.len());
+            let mut candidates: Vec<String> = vec![url.clone()];
+            for u in &crawl.in_scope_urls {
+                if u.contains('?') && !candidates.contains(u) { candidates.push(u.clone()); }
+            }
+            candidates.truncate(max_scan_targets.max(1));
+            println!("=== [2/2] scan {} target(s) + DOM ===", candidates.len());
+            let report = run_scan(&client, candidates, &scan, Some(crawl)).await?;
+            output_report(&report, &scan.format, &scan.output)
+        }
+        Cmd::Payloads { context, blind } => {
+            let ctx = match context.as_str() {
+                "attribute_double" => Context::AttributeDouble,
+                "attribute_single" => Context::AttributeSingle,
+                "attribute_unquoted" => Context::AttributeUnquoted,
+                "script" => Context::Script,
+                "comment" => Context::Comment,
+                "url_attribute" => Context::UrlAttribute,
+                "css_context" => Context::Css,
+                _ => Context::Html,
+            };
+            for p in payloads::for_context(&ctx) {
+                println!("{p}");
+            }
+            if let Some(cb) = blind {
+                let set = blind::generate(&cb, "payloads");
+                println!("\n# blind callback payloads (token {})", set.token);
+                for p in &set.payloads { println!("{p}"); }
+            }
+            Ok(())
+        }
+        Cmd::Scan(args) => {
+            let mut urls: Vec<String> = Vec::new();
+            if let Some(u) = &args.url {
+                urls.push(u.clone());
+            }
+            if let Some(list) = &args.list {
+                let text = if list == "-" {
+                    use std::io::Read;
+                    let mut buf = String::new();
+                    std::io::stdin().read_to_string(&mut buf)?;
+                    buf
+                } else {
+                    std::fs::read_to_string(list).context("reading --list file")?
+                };
+                urls.extend(
+                    text.lines()
+                        .map(|l| l.trim().to_string())
+                        .filter(|l| !l.is_empty() && !l.starts_with('#')),
+                );
+            }
+            if urls.is_empty() {
+                anyhow::bail!("give a URL or --list <file>");
+            }
+            let client = make_client(args.timeout)?;
+            let report = run_scan(&client, urls, &args, None).await?;
+            output_report(&report, &args.format, &args.output)?;
+            Ok(())
+        }
+    }
+}
