@@ -2,13 +2,29 @@
 
 [![Rust](https://img.shields.io/badge/Rust-stable-orange?logo=rust)](https://rustup.rs)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Version](https://img.shields.io/badge/version-0.6.0-green.svg)](Cargo.toml)
+[![Version](https://img.shields.io/badge/version-0.7.0-green.svg)](Cargo.toml)
 
 A fast, single-binary Rust XSS scanner that combines the best techniques
 from Dalfox, XSStrike, kxss/Gxss, Burp DOM Invader, XSS Hunter and
 OWASP ZAP's spider — reflection analysis, context-aware payloads,
 encoder-bypass rotation, DOM taint tracking, blind-XSS tooling and
 headless-browser confirmation in one CLI.
+
+```
+ __  __ ____ ____  _____ ____  ____  ____  _____ _____
+ \ \/ // ___/ ___||  ___| ____|  _ \|  _ \| ____|_   _|
+  \  / \___ \___ \| |_  |  _| | |_) | |_) |  _|   | |
+  /  \  ___) |__) |  _| | |___|  _ <|  _ <| |___  | |
+ /_/\_\|____/____/|_|   |_____|_| \_\_| \_\_____| |_|
+────────────────────────────────────────────────────────
+  xssferret — Rust XSS scanner · authorized testing only
+  Author  : Sunjid Ahmed
+  GitHub  : https://github.com/r00tsunjid
+  Version : 0.7.0
+────────────────────────────────────────────────────────
+```
+
+**Author:** Sunjid Ahmed · **GitHub:** https://github.com/r00tsunjid
 
 ## ⚠️ Authorized testing only
 
@@ -21,6 +37,7 @@ illegal. The author accepts no liability for misuse.
 
 | Feature | Inspired by |
 |---|---|
+| **Professional CLI theme** — gradient ASCII banner (author/GitHub/version) on startup + `--help`, colorized findings (`[VULN]` red, `[OK]` green, `[info]` cyan, `[warn]` yellow), styled progress steps + progress bar; honors `NO_COLOR`, `TERM=dumb` and non-TTY pipes (stdout/JSON stay clean), `--color auto\|always\|never`, `--no-banner` | Dalfox / XSStrike CLI |
 | Reflection check + **per-char survival classification** (`raw` / `entity_encoded` / `url_encoded` / `stripped` / `transformed`, `--per-char`) | kxss / Gxss |
 | **Multi-context detection** — every context a value lands in (HTML, attribute ×3, script, comment, URL attr, CSS), priority-ordered | XSStrike |
 | Context-aware payload fuzzing across all contexts, confirmed only on verbatim unencoded reflection | XSStrike / Dalfox |
@@ -160,6 +177,11 @@ xssferret payloads --payload-template "<script src={callback}/x.js></script>" \
 Run `xssferret <command> --help` for all options (`--timeout`, `--delay`,
 `--chrome-path`, `--verify-timeout`, `--reflect-only`, …).
 
+Global UI flags (any command): `--no-banner` hides the banner;
+`--color auto|always|never` controls ANSI colors (`auto` = TTY only and
+honors `NO_COLOR`; banner/progress go to stderr, so JSON reports and
+payload piping on stdout stay clean).
+
 ## How it works
 
 0. **Domain sweep** (`domain`) — Wayback CDX archive URLs + common-path
@@ -256,6 +278,7 @@ Run `xssferret <command> --help` for all options (`--timeout`, `--delay`,
 - [x] Cross-file DOM taint, stored auto-discovery, Chrome rate-limit counting
 - [x] Blind tunnel helper (`listen --tunnel cloudflared|ngrok`)
 - [x] Discovered-URLs file (`domain`/`crawl --urls-out`, default `urls.txt`; `--urls-only`)
+- [x] Professional CLI theme (banner + author/GitHub, colorized findings/progress, `NO_COLOR` aware)
 - [x] Manual payload crafting (`--payload`/`--payload-file`/`--payload-template`, `payloads --tag/--event/--attr/--encode`)
 
 ## License
