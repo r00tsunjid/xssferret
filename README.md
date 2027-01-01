@@ -424,7 +424,7 @@ picks the truecolor palette (default `neon`).
 - [x] Tokenizer DOM taint (comments/strings/regex blanked, class/object methods), `--allow-cross-origin-scripts`
 - [x] Multi-step login (`--login-steps`) + MFA TOTP (`--totp-env`)
 - [x] Stored sitemap-wide re-check (`--stored-all-pages`), `--tunnel auto` (cloudflared/ngrok/localtunnel)
-- [x] Chrome subresource rate limiting (CDP Fetch), `--wayback-check-all` (default limit 1000)
+- [x] Chrome subresource rate limiting (CDP Fetch), `--wayback-check-all` (default: all URLs checked)
 - [x] Real JS AST DOM taint (oxc) + eval-code taint + prototype-pollution shapes
 - [x] SSO redirect following in login, stored batch markers (pages+params, not pages×params)
 - [x] Blind `--oob-poll` (interactsh-client / HTTP endpoint), WebSocket frame pacing
