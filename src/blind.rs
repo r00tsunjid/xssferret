@@ -73,12 +73,13 @@ fn find_binary(name: &str) -> Option<std::path::PathBuf> {
     std::env::split_paths(&path).map(|d| d.join(name)).find(|p| p.is_file())
 }
 
-/// Extract a public tunnel URL from cloudflared/ngrok output.
+/// Extract a public tunnel URL from cloudflared/ngrok/localtunnel output.
 pub fn tunnel_url_from_line(line: &str) -> Option<String> {
     for token in line.split(|c: char| c.is_whitespace() || c == '"' || c == '|' || c == '=') {
         let token = token.trim_matches(|c| c == ',' || c == ';');
         if (token.starts_with("https://") || token.starts_with("http://"))
-            && (token.contains("trycloudflare.com") || token.contains("ngrok"))
+            && (token.contains("trycloudflare.com") || token.contains("ngrok")
+                || token.contains(".loca.lt"))
         {
             return Some(token.trim_end_matches('/').to_string());
         }
@@ -86,61 +87,97 @@ pub fn tunnel_url_from_line(line: &str) -> Option<String> {
     None
 }
 
-/// Spawn a tunnel helper (`cloudflared` or `ngrok`) exposing the local
-/// collector, printing the public callback URL when it appears.
-/// Missing binary => clear install instructions, collector still runs.
-pub fn spawn_tunnel(kind: &str, port: u16) -> Option<tokio::process::Child> {
-    let (bin_name, args, install): (&str, Vec<String>, &str) = match kind {
-        "cloudflared" => ("cloudflared",
+/// Tunnel helpers in `--tunnel auto` preference order:
+/// (kind, binary name, args template with {port}, install hint).
+/// No auto-download: only binaries already on PATH are spawned.
+pub fn tunnel_candidates(port: u16) -> Vec<(&'static str, &'static str, Vec<String>, &'static str)> {
+    vec![
+        ("cloudflared", "cloudflared",
             vec!["tunnel".into(), "--url".into(), format!("http://localhost:{port}")],
             "install: https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/downloads/ (or: winget install Cloudflare.cloudflared / brew install cloudflared)"),
-        "ngrok" => ("ngrok",
+        ("ngrok", "ngrok",
             vec!["http".into(), port.to_string(), "--log=stdout".into()],
             "install: https://ngrok.com/download (or: winget install ngrok.ngrok / brew install ngrok), then `ngrok config add-authtoken <token>`"),
-        other => {
-            eprintln!("{} unknown --tunnel '{other}' (use cloudflared or ngrok); collector runs without a tunnel", ui::e_tag("warn"));
-            return None;
-        }
+        ("localtunnel", "lt",
+            vec!["--port".into(), port.to_string()],
+            "install: npm install -g localtunnel (provides the `lt` binary)"),
+    ]
+}
+
+/// Spawn a tunnel helper exposing the local collector, printing the
+/// public callback URL when it appears. `kind` is `cloudflared`,
+/// `ngrok`, `localtunnel`, or `auto` (try each installed helper in
+/// that order). Nothing is downloaded: a missing binary prints
+/// install instructions and the collector still runs locally.
+pub fn spawn_tunnel(kind: &str, port: u16) -> Option<tokio::process::Child> {
+    let candidates = tunnel_candidates(port);
+    let wanted: Vec<_> = if kind == "auto" {
+        candidates.iter().collect()
+    } else {
+        candidates.iter().filter(|(k, _, _, _)| *k == kind).collect()
     };
-    let Some(bin) = find_binary(bin_name) else {
-        eprintln!("{} --tunnel {kind}: '{bin_name}' not found on PATH.", ui::e_tag("warn"));
-        eprintln!("  {install}");
-        eprintln!("  then re-run, or expose manually: {bin_name} {} -- collector keeps running locally on port {port}",
-            args.join(" "));
+    if wanted.is_empty() {
+        eprintln!("{} unknown --tunnel '{kind}' (use auto, cloudflared, ngrok or localtunnel); collector runs without a tunnel",
+            ui::e_tag("warn"));
         return None;
-    };
-    println!("{} starting tunnel: {} {}", ui::tag("*"), bin.display(), args.join(" "));
-    match tokio::process::Command::new(&bin).args(&args)
-        .stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped())
-        .kill_on_drop(true).spawn()
-    {
-        Ok(mut child) => {
-            for stream in [child.stdout.take().map(|s| Box::new(s) as Box<dyn tokio::io::AsyncRead + Unpin + Send>),
-                           child.stderr.take().map(|s| Box::new(s) as Box<dyn tokio::io::AsyncRead + Unpin + Send>)]
-                .into_iter().flatten()
-            {
-                tokio::spawn(async move {
-                    use tokio::io::AsyncBufReadExt;
-                    let mut lines = tokio::io::BufReader::new(stream).lines();
-                    let mut announced = false;
-                    while let Ok(Some(line)) = lines.next_line().await {
-                        if !announced {
-                            if let Some(url) = tunnel_url_from_line(&line) {
-                                println!("{} tunnel up: {}", ui::tag("+"), ui::cyan(&url));
-                                println!("{} use as blind callback: xssferret blind --callback {url} --label <field>", ui::tag("+"));
-                                announced = true;
+    }
+    for (name, bin_name, args, install) in &wanted {
+        let Some(bin) = find_binary(bin_name) else {
+            if kind != "auto" {
+                eprintln!("{} --tunnel {kind}: '{bin_name}' not found on PATH.", ui::e_tag("warn"));
+                eprintln!("  {install}");
+                eprintln!("  then re-run, or expose manually: {bin_name} {} -- collector keeps running locally on port {port}",
+                    args.join(" "));
+            }
+            continue;
+        };
+        if kind == "auto" {
+            println!("{} --tunnel auto: using {name} ({})", ui::tag("*"), bin.display());
+        }
+        println!("{} starting tunnel: {} {}", ui::tag("*"), bin.display(), args.join(" "));
+        match tokio::process::Command::new(&bin).args(args)
+            .stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped())
+            .kill_on_drop(true).spawn()
+        {
+            Ok(mut child) => {
+                for stream in [child.stdout.take().map(|s| Box::new(s) as Box<dyn tokio::io::AsyncRead + Unpin + Send>),
+                               child.stderr.take().map(|s| Box::new(s) as Box<dyn tokio::io::AsyncRead + Unpin + Send>)]
+                    .into_iter().flatten()
+                {
+                    tokio::spawn(async move {
+                        use tokio::io::AsyncBufReadExt;
+                        let mut lines = tokio::io::BufReader::new(stream).lines();
+                        let mut announced = false;
+                        while let Ok(Some(line)) = lines.next_line().await {
+                            if !announced {
+                                if let Some(url) = tunnel_url_from_line(&line) {
+                                    println!("{} tunnel up: {}", ui::tag("+"), ui::cyan(&url));
+                                    println!("{} use as blind callback: xssferret blind --callback {url} --label <field>", ui::tag("+"));
+                                    announced = true;
+                                }
                             }
                         }
-                    }
-                });
+                    });
+                }
+                return Some(child);
             }
-            Some(child)
-        }
-        Err(e) => {
-            eprintln!("{} could not start {bin_name}: {e}; collector runs without a tunnel", ui::e_tag("warn"));
-            None
+            Err(e) => {
+                eprintln!("{} could not start {bin_name}: {e}{}", ui::e_tag("warn"),
+                    if kind == "auto" { "; trying the next tunnel helper" }
+                    else { "; collector runs without a tunnel" });
+                continue;
+            }
         }
     }
+    if kind == "auto" {
+        eprintln!("{} --tunnel auto: no tunnel helper found on PATH (tried cloudflared, ngrok, lt/localtunnel).",
+            ui::e_tag("warn"));
+        for (_, _, _, install) in &candidates {
+            eprintln!("  {install}");
+        }
+        eprintln!("  collector keeps running locally on port {port}; expose it with any tunnel and use that URL as the callback");
+    }
+    None
 }
 
 /// Minimal HTTP collector: logs GET/POST hits (with token->label lookup)
@@ -208,5 +245,11 @@ mod tests {
             tunnel_url_from_line(r#"lvl=info msg="started tunnel" url=https://abc.ngrok-free.app"#).as_deref(),
             Some("https://abc.ngrok-free.app"));
         assert!(tunnel_url_from_line("no url here").is_none());
+        assert_eq!(
+            tunnel_url_from_line("your url is: https://tame-pandas-jump.loca.lt").as_deref(),
+            Some("https://tame-pandas-jump.loca.lt"));
+        // auto preference order: cloudflared, ngrok, localtunnel
+        let kinds: Vec<&str> = tunnel_candidates(8000).iter().map(|c| c.0).collect();
+        assert_eq!(kinds, vec!["cloudflared", "ngrok", "localtunnel"]);
     }
 }

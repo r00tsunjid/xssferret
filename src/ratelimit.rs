@@ -8,6 +8,9 @@ pub struct RateLimiter {
     rate: f64, // tokens per second
     burst: f64,
     state: Mutex<(f64, Instant)>, // (tokens, last refill)
+    /// Tokens handed out so far (scanner + crawler + Chrome
+    /// subresources via CDP Fetch interception)
+    counted: std::sync::atomic::AtomicU64,
 }
 
 impl RateLimiter {
@@ -20,6 +23,7 @@ impl RateLimiter {
             rate: rate_per_sec,
             burst,
             state: Mutex::new((burst, Instant::now())),
+            counted: std::sync::atomic::AtomicU64::new(0),
         }))
     }
 
@@ -34,12 +38,19 @@ impl RateLimiter {
                 st.1 = now;
                 if st.0 >= 1.0 {
                     st.0 -= 1.0;
+                    self.counted.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     return;
                 }
                 Duration::from_secs_f64((1.0 - st.0) / self.rate)
             };
             tokio::time::sleep(wait).await;
         }
+    }
+
+    /// How many requests have been counted/throttled so far.
+    #[allow(dead_code)]
+    pub fn counted(&self) -> u64 {
+        self.counted.load(std::sync::atomic::Ordering::Relaxed)
     }
 }
 
@@ -56,6 +67,7 @@ mod tests {
         // 5 tokens beyond burst at 20/s => >= ~200ms (allow slack)
         assert!(start.elapsed() >= Duration::from_millis(150), "{:?}", start.elapsed());
         assert!(start.elapsed() < Duration::from_secs(3));
+        assert_eq!(rl.counted(), 25);
     }
     #[test]
     fn zero_means_unlimited() {

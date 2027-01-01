@@ -15,6 +15,9 @@
 //! gracefully: findings keep `verified: null` plus a note explaining why.
 
 use chromiumoxide::browser::{Browser, BrowserConfig};
+use chromiumoxide::cdp::browser_protocol::fetch::{
+    ContinueRequestParams, EnableParams as FetchEnableParams, EventRequestPaused,
+};
 use chromiumoxide::cdp::browser_protocol::network::{
     CookieParam, Headers, SetExtraHttpHeadersParams,
 };
@@ -117,23 +120,231 @@ pub struct VerifyOutcome {
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct DomDynamicHit { pub sink: String, pub snippet: String, pub entry_point: String }
 
-/// Login form fill config (--login-url/--username/--password-env).
-/// The password is resolved from an environment variable by the CLI
-/// layer and is never printed or logged.
-#[derive(Debug, Clone)]
+/// Login form fill config (--login-url/--username/--password-env,
+/// --login-steps FILE, --totp-env ENV). Secrets are resolved from
+/// environment variables by the CLI layer and are never printed or
+/// logged.
+#[derive(Debug, Clone, Default)]
 pub struct LoginConfig {
     pub url: String,
     pub username: String,
     pub password: String,
+    /// Multi-step login (--login-steps): executed in order instead of
+    /// the single username+password form when non-empty.
+    pub steps: Vec<LoginStep>,
+    /// TOTP shared secret (base32, from --totp-env's env var). After
+    /// the password step, an OTP field is filled with the current
+    /// 6-digit code.
+    pub totp_secret: Option<String>,
+}
+
+/// One step of a multi-step login (--login-steps JSON file). Every
+/// secret arrives via a named environment variable (`password_env`,
+/// `value_env`, `totp_env` in the file); plain `value` is only for
+/// non-secret fields (e.g. a tenant/company code).
+#[derive(Debug, Clone, Default)]
+pub struct LoginStep {
+    /// Navigate here first (optional; omit to stay on the page)
+    pub url: Option<String>,
+    /// Fill the username-ish field with this
+    pub username: Option<String>,
+    /// Resolved password (from the step's `password_env`)
+    pub password: Option<String>,
+    /// CSS selector to fill with `value`
+    pub selector: Option<String>,
+    /// Value for `selector` (plain, or resolved from `value_env`)
+    pub value: Option<String>,
+    /// Fill the OTP field with a TOTP code from this resolved secret
+    pub totp_secret: Option<String>,
+    /// CSS selector to click
+    pub click_selector: Option<String>,
+    /// Submit the form / click the submit button after filling
+    pub submit: bool,
+    /// Extra settle wait after this step (ms)
+    pub wait_ms: u64,
+}
+
+/// Parse a --login-steps JSON file: an array of step objects, e.g.
+/// `[{"url":"https://ex/login","username":"alice","password_env":"XF_PW","submit":true},
+///   {"totp_env":"XF_TOTP","submit":true}]`
+/// Secret fields name environment variables; a missing/empty env var
+/// is an error (never a silent empty fill). Values are never logged.
+pub fn parse_login_steps(text: &str) -> Result<Vec<LoginStep>, String> {
+    let raw: Vec<serde_json::Value> = serde_json::from_str(text)
+        .map_err(|e| format!("--login-steps: not a JSON array of steps: {e}"))?;
+    if raw.is_empty() {
+        return Err("--login-steps: file contains no steps".into());
+    }
+    let env_value = |obj: &serde_json::Map<String, serde_json::Value>, key: &str|
+        -> Result<Option<String>, String> {
+        match obj.get(key).and_then(|v| v.as_str()) {
+            None => Ok(None),
+            Some(name) => {
+                let v = std::env::var(name).map_err(|_| format!(
+                    "--login-steps: {key} {name}: environment variable is not set"))?;
+                if v.is_empty() {
+                    return Err(format!(
+                        "--login-steps: {key} {name}: environment variable is empty"));
+                }
+                Ok(Some(v))
+            }
+        }
+    };
+    let mut steps = Vec::new();
+    for (i, item) in raw.iter().enumerate() {
+        let obj = item.as_object().ok_or_else(||
+            format!("--login-steps: step {} is not a JSON object", i + 1))?;
+        let get_str = |k: &str| obj.get(k).and_then(|v| v.as_str()).map(|v| v.to_string());
+        let mut step = LoginStep {
+            url: get_str("url"),
+            username: get_str("username"),
+            selector: get_str("selector"),
+            value: get_str("value"),
+            click_selector: get_str("click_selector")
+                .or_else(|| get_str("click")),
+            submit: obj.get("submit").and_then(|v| v.as_bool()).unwrap_or(false),
+            wait_ms: obj.get("wait_ms").and_then(|v| v.as_u64()).unwrap_or(0),
+            ..Default::default()
+        };
+        step.password = env_value(obj, "password_env")?;
+        if let Some(v) = env_value(obj, "value_env")? {
+            step.value = Some(v);
+        }
+        step.totp_secret = env_value(obj, "totp_env")?;
+        steps.push(step);
+    }
+    Ok(steps)
+}
+
+// ---- TOTP (RFC 6238, HMAC-SHA1) -------------------------------------
+// Implemented directly (SHA-1 + HMAC + base32) so no extra crates are
+// needed. Secret from env only; the generated code is filled into the
+// page and never logged.
+
+fn sha1(data: &[u8]) -> [u8; 20] {
+    let mut h: [u32; 5] = [0x67452301, 0xEFCDAB89, 0x98BADCFE, 0x10325476, 0xC3D2E1F0];
+    let bit_len = (data.len() as u64) * 8;
+    let mut msg = data.to_vec();
+    msg.push(0x80);
+    while msg.len() % 64 != 56 { msg.push(0); }
+    msg.extend_from_slice(&bit_len.to_be_bytes());
+    for chunk in msg.chunks_exact(64) {
+        let mut w = [0u32; 80];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes([chunk[i * 4], chunk[i * 4 + 1],
+                chunk[i * 4 + 2], chunk[i * 4 + 3]]);
+        }
+        for i in 16..80 {
+            w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
+        }
+        let (mut a, mut b, mut c, mut d, mut e) = (h[0], h[1], h[2], h[3], h[4]);
+        for (i, &wi) in w.iter().enumerate() {
+            let (f, k) = match i {
+                0..=19 => ((b & c) | ((!b) & d), 0x5A827999u32),
+                20..=39 => (b ^ c ^ d, 0x6ED9EBA1),
+                40..=59 => ((b & c) | (b & d) | (c & d), 0x8F1BBCDC),
+                _ => (b ^ c ^ d, 0xCA62C1D6),
+            };
+            let tmp = a.rotate_left(5).wrapping_add(f)
+                .wrapping_add(e).wrapping_add(k).wrapping_add(wi);
+            e = d; d = c; c = b.rotate_left(30); b = a; a = tmp;
+        }
+        h[0] = h[0].wrapping_add(a);
+        h[1] = h[1].wrapping_add(b);
+        h[2] = h[2].wrapping_add(c);
+        h[3] = h[3].wrapping_add(d);
+        h[4] = h[4].wrapping_add(e);
+    }
+    let mut out = [0u8; 20];
+    for (i, v) in h.iter().enumerate() {
+        out[i * 4..i * 4 + 4].copy_from_slice(&v.to_be_bytes());
+    }
+    out
+}
+
+fn hmac_sha1(key: &[u8], data: &[u8]) -> [u8; 20] {
+    let mut key_block = [0u8; 64];
+    if key.len() > 64 {
+        key_block[..20].copy_from_slice(&sha1(key));
+    } else {
+        key_block[..key.len()].copy_from_slice(key);
+    }
+    let mut inner: Vec<u8> = key_block.iter().map(|b| b ^ 0x36).collect();
+    inner.extend_from_slice(data);
+    let inner_hash = sha1(&inner);
+    let mut outer: Vec<u8> = key_block.iter().map(|b| b ^ 0x5c).collect();
+    outer.extend_from_slice(&inner_hash);
+    sha1(&outer)
+}
+
+/// Decode a base32 TOTP secret (spaces/hyphens ignored, padding
+/// optional). Accepts a full `otpauth://` URL too.
+pub fn decode_totp_secret(secret: &str) -> Result<Vec<u8>, String> {
+    let secret = secret.trim();
+    let secret = if secret.starts_with("otpauth://") {
+        secret.split("secret=").nth(1)
+            .map(|s| s.split('&').next().unwrap_or(""))
+            .ok_or("otpauth:// URL has no secret= parameter")?
+    } else {
+        secret
+    };
+    let cleaned: String = secret.chars()
+        .filter(|c| !matches!(c, ' ' | '-' | '='))
+        .map(|c| c.to_ascii_uppercase())
+        .collect();
+    if cleaned.is_empty() {
+        return Err("TOTP secret is empty".into());
+    }
+    let mut out: Vec<u8> = Vec::new();
+    let (mut buffer, mut bits) = (0u32, 0u32);
+    for c in cleaned.chars() {
+        let v = match c {
+            'A'..='Z' => c as u32 - 'A' as u32,
+            '2'..='7' => c as u32 - '2' as u32 + 26,
+            _ => return Err(format!("TOTP secret is not base32 (bad char '{c}')")),
+        };
+        buffer = (buffer << 5) | v;
+        bits += 5;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((buffer >> bits) as u8);
+        }
+    }
+    if out.is_empty() {
+        return Err("TOTP secret decoded to nothing".into());
+    }
+    Ok(out)
+}
+
+/// TOTP code for a unix timestamp (30s step, 6 digits unless
+/// `digits` says otherwise -- 8 for the RFC test vectors).
+pub fn totp_at(secret: &str, unix_secs: u64, digits: u32) -> Result<String, String> {
+    let key = decode_totp_secret(secret)?;
+    let counter = unix_secs / 30;
+    let hash = hmac_sha1(&key, &counter.to_be_bytes());
+    let offset = (hash[19] & 0x0f) as usize;
+    let code = ((hash[offset] as u32 & 0x7f) << 24)
+        | ((hash[offset + 1] as u32) << 16)
+        | ((hash[offset + 2] as u32) << 8)
+        | (hash[offset + 3] as u32);
+    Ok(format!("{:0width$}", code % 10u32.pow(digits), width = digits as usize))
+}
+
+/// Current 6-digit TOTP code.
+pub fn totp_now(secret: &str) -> Result<String, String> {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs()).unwrap_or(0);
+    totp_at(secret, now, 6)
 }
 
 pub struct Verifier {
     browser: Browser,
     handler: tokio::task::JoinHandle<()>,
     pub chrome_path: PathBuf,
-    /// Optional shared limiter: one token per browser page load, so
-    /// --rate-limit also counts Chrome traffic (approximately -- a page
-    /// load may fetch subresources, which are not individually counted).
+    /// Optional shared limiter: with CDP Fetch interception every
+    /// subresource request the page makes takes one token, so
+    /// --rate-limit counts (and throttles) real Chrome traffic.
     rate_limiter: Option<Arc<crate::ratelimit::RateLimiter>>,
     /// Optional login performed once (first page) so authenticated
     /// SPA routes render; session cookies persist in the browser.
@@ -214,13 +425,19 @@ impl Verifier {
     }
 
     /// Fill + submit the login form once, on `page`, before the real
-    /// navigation. Best-effort: failures are noted on stderr and the
-    /// caller proceeds (cookie/header auth may still apply). The
-    /// password value is only ever sent to the page, never logged.
+    /// navigation. Supports the single username+password form, a
+    /// TOTP second factor (--totp-env), and multi-step logins
+    /// (--login-steps). Best-effort: failures are noted on stderr and
+    /// the caller proceeds (cookie/header auth may still apply).
+    /// Secret values are only ever sent to the page, never logged.
     async fn maybe_login(&self, page: &chromiumoxide::Page, timeout: Duration) {
         let Some(login) = &self.login else { return };
         if self.logged_in.swap(true, std::sync::atomic::Ordering::SeqCst) {
             return; // already attempted; cookies persist in this browser
+        }
+        if !login.steps.is_empty() {
+            self.run_login_steps(page, timeout, &login.steps).await;
+            return;
         }
         let nav = tokio::time::timeout(timeout, page.goto(login.url.as_str())).await;
         if !matches!(nav, Ok(Ok(_))) {
@@ -241,6 +458,9 @@ impl Verifier {
             .ok().and_then(|r| r.into_value::<bool>().ok()).unwrap_or(false);
         if filled {
             tokio::time::sleep(Duration::from_millis(1500)).await;
+            if let Some(secret) = &login.totp_secret {
+                self.fill_totp(page, secret).await;
+            }
             let here = page.evaluate("location.href").await
                 .ok().and_then(|r| r.into_value::<String>().ok())
                 .unwrap_or_default();
@@ -252,6 +472,145 @@ impl Verifier {
         }
     }
 
+    /// Fill an OTP/TOTP field with the current code and submit.
+    /// The code itself is never logged.
+    async fn fill_totp(&self, page: &chromiumoxide::Page, secret: &str) {
+        // wait briefly for the MFA page/field to appear
+        for _ in 0..10 {
+            let present = page.evaluate(OTP_PRESENT_JS).await
+                .ok().and_then(|r| r.into_value::<bool>().ok()).unwrap_or(false);
+            if present { break; }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+        match totp_now(secret) {
+            Ok(code) => {
+                let js = format!("({})({})", OTP_JS,
+                    serde_json::to_string(&code).unwrap_or_else(|_| "\"\"".into()));
+                let filled = page.evaluate(js.as_str()).await
+                    .ok().and_then(|r| r.into_value::<bool>().ok()).unwrap_or(false);
+                if filled {
+                    tokio::time::sleep(Duration::from_millis(1500)).await;
+                    eprintln!("{} TOTP code submitted (MFA step)", crate::ui::e_tag("OK"));
+                } else {
+                    eprintln!("{} no OTP field found for TOTP step; continuing",
+                        crate::ui::e_tag("warn"));
+                }
+            }
+            Err(e) => eprintln!("{} TOTP failed: {e}; continuing without MFA",
+                crate::ui::e_tag("warn")),
+        }
+    }
+
+    /// Execute a --login-steps sequence in order.
+    async fn run_login_steps(&self, page: &chromiumoxide::Page,
+                             timeout: Duration, steps: &[LoginStep]) {
+        for (i, step) in steps.iter().enumerate() {
+            if let Some(url) = &step.url {
+                let nav = tokio::time::timeout(timeout, page.goto(url.as_str())).await;
+                if !matches!(nav, Ok(Ok(_))) {
+                    eprintln!("{} login step {}: page did not load ({url}); continuing",
+                        crate::ui::e_tag("warn"), i + 1);
+                    continue;
+                }
+                tokio::time::sleep(Duration::from_millis(800)).await;
+            }
+            // username/password heuristics (same as single-step login)
+            if step.username.is_some() || step.password.is_some() {
+                let js = format!("({})({}, {})", LOGIN_JS,
+                    serde_json::to_string(step.username.as_deref().unwrap_or(""))
+                        .unwrap_or_else(|_| "\"\"".into()),
+                    serde_json::to_string(step.password.as_deref().unwrap_or(""))
+                        .unwrap_or_else(|_| "\"\"".into()));
+                // LOGIN_JS submits when it finds a button; for a step
+                // that only fills, that is still the usual flow. When
+                // the step has more actions, they run after.
+                let _ = page.evaluate(js.as_str()).await;
+                tokio::time::sleep(Duration::from_millis(1200)).await;
+            }
+            if let (Some(selector), Some(value)) = (&step.selector, &step.value) {
+                let js = format!("({})({}, {})", FILL_SELECTOR_JS,
+                    serde_json::to_string(selector).unwrap_or_else(|_| "\"\"".into()),
+                    serde_json::to_string(value).unwrap_or_else(|_| "\"\"".into()));
+                let filled = page.evaluate(js.as_str()).await
+                    .ok().and_then(|r| r.into_value::<bool>().ok()).unwrap_or(false);
+                if !filled {
+                    eprintln!("{} login step {}: selector '{selector}' not found",
+                        crate::ui::e_tag("warn"), i + 1);
+                }
+            }
+            if let Some(secret) = &step.totp_secret {
+                self.fill_totp(page, secret).await;
+            }
+            if let Some(selector) = &step.click_selector {
+                let js = format!("({})({})", CLICK_SELECTOR_JS,
+                    serde_json::to_string(selector).unwrap_or_else(|_| "\"\"".into()));
+                let clicked = page.evaluate(js.as_str()).await
+                    .ok().and_then(|r| r.into_value::<bool>().ok()).unwrap_or(false);
+                if !clicked {
+                    eprintln!("{} login step {}: click selector '{selector}' not found",
+                        crate::ui::e_tag("warn"), i + 1);
+                }
+                tokio::time::sleep(Duration::from_millis(1000)).await;
+            }
+            if step.submit && step.username.is_none() && step.password.is_none()
+                && step.totp_secret.is_none() {
+                // fill-only steps (selector/value) still need their submit;
+                // username/password and TOTP steps submit inside their JS
+                let _ = page.evaluate(SUBMIT_JS).await;
+                tokio::time::sleep(Duration::from_millis(1200)).await;
+            }
+            if step.wait_ms > 0 {
+                tokio::time::sleep(Duration::from_millis(step.wait_ms)).await;
+            }
+            eprintln!("{} login step {}/{} done", crate::ui::e_tag("OK"),
+                i + 1, steps.len());
+        }
+        let here = page.evaluate("location.href").await
+            .ok().and_then(|r| r.into_value::<String>().ok())
+            .unwrap_or_default();
+        eprintln!("{} multi-step login finished (now at {})",
+            crate::ui::e_tag("OK"), here);
+    }
+
+    /// Subresource rate limiting via CDP Fetch interception: every
+    /// HTTP(S) request the page makes (document, scripts, XHR, images,
+    /// ...) is paused, takes one token from the shared bucket, then
+    /// continues. This replaces the old one-token-per-page-load
+    /// approximation. Returns a task handle to abort after the page
+    /// closes; `None` when no limiter is configured (or Fetch could
+    /// not be enabled -- then one token is taken as a fallback).
+    async fn arm_subresource_rate_limit(
+        &self, page: &chromiumoxide::Page,
+    ) -> Option<tokio::task::JoinHandle<()>> {
+        let limiter = self.rate_limiter.clone()?;
+        let mut stream = match page.event_listener::<EventRequestPaused>().await {
+            Ok(s) => s,
+            Err(_) => {
+                limiter.wait().await;
+                return None;
+            }
+        };
+        if page.execute(FetchEnableParams::default()).await.is_err() {
+            limiter.wait().await;
+            return None;
+        }
+        let page = page.clone();
+        Some(tokio::spawn(async move {
+            while let Some(ev) = stream.next().await {
+                let (page, limiter, request_id) =
+                    (page.clone(), limiter.clone(), ev.request_id.clone());
+                // one task per paused request so a slow token wait
+                // does not serialize unrelated subresources beyond
+                // what the bucket itself enforces
+                tokio::spawn(async move {
+                    limiter.wait().await;
+                    let _ = page.execute(ContinueRequestParams::new(request_id)).await;
+                });
+            }
+        }))
+    }
+
+    #[allow(dead_code)]
     async fn throttle(&self) {
         if let Some(rl) = &self.rate_limiter { rl.wait().await; }
     }
@@ -265,7 +624,6 @@ impl Verifier {
         headers: &[String],
         timeout: Duration,
     ) -> VerifyOutcome {
-        self.throttle().await;
         match tokio::time::timeout(timeout + Duration::from_secs(10), self.verify_inner(url, cookie, headers, timeout)).await {
             Ok(outcome) => outcome,
             Err(_) => VerifyOutcome {
@@ -291,6 +649,8 @@ impl Verifier {
                 }
             }
         };
+
+        let rate_task = self.arm_subresource_rate_limit(&page).await;
 
         // 2) Dialog-event safety net: record + accept any real dialog.
         let dialog_msgs: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
@@ -361,6 +721,9 @@ impl Verifier {
             if let Some(t) = dialog_task {
                 t.abort();
             }
+            if let Some(t) = rate_task {
+                t.abort();
+            }
             let _ = page.close().await;
             return VerifyOutcome {
                 verified: None,
@@ -408,6 +771,9 @@ impl Verifier {
             t.abort();
         }
         let _ = page.close().await;
+        if let Some(t) = rate_task {
+            t.abort();
+        }
 
         let fired = hooked
             .iter()
@@ -473,9 +839,9 @@ impl Verifier {
         let base = url.split('#').next().unwrap_or(url).split('?').next().unwrap_or(url);
         let mut hits = Vec::new();
         for suffix in [format!("#{canary}"), format!("?{canary}={canary}")] {
-            self.throttle().await;
             let page = self.browser.new_page("about:blank").await
                 .map_err(|e| format!("could not open page: {e}"))?;
+            let rate_task = self.arm_subresource_rate_limit(&page).await;
             self.maybe_login(&page, timeout).await;
             let _ = page.evaluate_on_new_document(init.as_str()).await;
             let target = format!("{base}{suffix}");
@@ -491,6 +857,9 @@ impl Verifier {
                 });
             }
             let _ = page.close().await;
+            if let Some(t) = rate_task {
+                t.abort();
+            }
         }
         Ok(hits)
     }
@@ -537,9 +906,9 @@ impl Verifier {
         interact: bool,
         type_text: bool,
     ) -> Result<String, String> {
-        self.throttle().await;
         let page = self.browser.new_page("about:blank").await
             .map_err(|e| format!("could not open page: {e}"))?;
+        let rate_task = self.arm_subresource_rate_limit(&page).await;
         if let Some(cookie) = cookie {
             for pair in cookie.split(';') {
                 if let Some((name, value)) = pair.trim().split_once('=') {
@@ -575,8 +944,16 @@ impl Verifier {
         let nav = tokio::time::timeout(timeout, page.goto(url)).await;
         match nav {
             Ok(Ok(_)) => {}
-            Ok(Err(e)) => { let _ = page.close().await; return Err(format!("navigation error: {e}")); }
-            Err(_) => { let _ = page.close().await; return Err("navigation timed out".into()); }
+            Ok(Err(e)) => {
+                let _ = page.close().await;
+                if let Some(t) = rate_task { t.abort(); }
+                return Err(format!("navigation error: {e}"));
+            }
+            Err(_) => {
+                let _ = page.close().await;
+                if let Some(t) = rate_task { t.abort(); }
+                return Err("navigation timed out".into());
+            }
         }
         // let async rendering / fetch-driven DOM updates settle
         tokio::time::sleep(Duration::from_millis(1200)).await;
@@ -612,6 +989,9 @@ impl Verifier {
             }
         }
         let _ = page.close().await;
+        if let Some(t) = rate_task {
+            t.abort();
+        }
         Ok(html)
     }
 
@@ -637,6 +1017,47 @@ mod tests {
         );
         // Payloads without alert are left untouched.
         assert_eq!(verification_payload("javascript:fetch(1)"), "javascript:fetch(1)");
+    }
+
+    #[test]
+    fn totp_rfc6238_vectors() {
+        // RFC 6238 Appendix B, SHA-1 secret "12345678901234567890"
+        // base32 of that ASCII secret:
+        let secret = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ";
+        assert_eq!(totp_at(secret, 59, 8).unwrap(), "94287082");
+        assert_eq!(totp_at(secret, 1111111109, 8).unwrap(), "07081804");
+        assert_eq!(totp_at(secret, 1234567890, 8).unwrap(), "89005924");
+        assert_eq!(totp_at(secret, 59, 6).unwrap(), "287082");
+        // spaces / lowercase / otpauth URL spellings
+        assert_eq!(totp_at("gezd gnbv gy3t qojq gezd gnbv gy3t qojq", 59, 6).unwrap(),
+            "287082");
+        assert_eq!(totp_at(
+            "otpauth://totp/Ex:alice?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ&issuer=Ex",
+            59, 6).unwrap(), "287082");
+        assert!(totp_at("not!base32", 59, 6).is_err());
+        assert!(totp_at("", 59, 6).is_err());
+    }
+
+    #[test]
+    fn login_steps_parse_env_secrets() {
+        std::env::set_var("XF_TEST_PW_STEPS", "s3cret");
+        std::env::set_var("XF_TEST_TOTP_STEPS", "GEZDGNBVGY3TQOJQ");
+        let steps = parse_login_steps(r##"[
+            {"url":"https://ex.test/login","username":"alice",
+             "password_env":"XF_TEST_PW_STEPS","submit":true},
+            {"selector":"#tenant","value":"acme","submit":true,"wait_ms":250},
+            {"totp_env":"XF_TEST_TOTP_STEPS","submit":true}
+        ]"##).unwrap();
+        assert_eq!(steps.len(), 3);
+        assert_eq!(steps[0].password.as_deref(), Some("s3cret"));
+        assert_eq!(steps[1].selector.as_deref(), Some("#tenant"));
+        assert_eq!(steps[1].wait_ms, 250);
+        assert!(steps[2].totp_secret.is_some());
+        // missing env var is a hard error, not an empty fill
+        assert!(parse_login_steps(
+            r#"[{"password_env":"XF_TEST_DEFINITELY_UNSET_VAR"}]"#).is_err());
+        assert!(parse_login_steps("[]").is_err());
+        assert!(parse_login_steps("{}").is_err());
     }
 
     #[test]
@@ -783,6 +1204,99 @@ const SEARCH_SUBMIT_JS: &str = r#"(() => {
   if (input) {
     input.dispatchEvent(new KeyboardEvent('keydown',
       {key: 'Enter', code: 'Enter', bubbles: true}));
+    return true;
+  }
+  return false;
+})()"#;
+
+
+/// Is an OTP/TOTP field present? (autocomplete=one-time-code, or
+/// name/id/placeholder hints, or a lone numeric input)
+const OTP_PRESENT_JS: &str = r#"(() => {
+  if (document.querySelector('input[autocomplete="one-time-code"]')) return true;
+  const hint = /otp|totp|mfa|2fa|one[- ]?time|verification code|authenticator/i;
+  return [...document.querySelectorAll('input')].some(el =>
+    hint.test((el.name || '') + ' ' + (el.id || '') + ' ' +
+      (el.placeholder || '') + ' ' + (el.getAttribute('aria-label') || '')));
+})()"#;
+
+/// Fill the OTP field with `code` (handles split single-digit boxes)
+/// and submit. The code arrives as a JSON string literal.
+const OTP_JS: &str = r#"function (code) {
+  const setVal = (el, v) => {
+    const setter = Object.getOwnPropertyDescriptor(
+      window.HTMLInputElement.prototype, 'value');
+    if (setter && setter.set) setter.set.call(el, v); else el.value = v;
+    el.dispatchEvent(new Event('input', {bubbles: true}));
+    el.dispatchEvent(new Event('change', {bubbles: true}));
+    el.dispatchEvent(new KeyboardEvent('keyup', {key: v.slice(-1), bubbles: true}));
+  };
+  const hint = /otp|totp|mfa|2fa|one[- ]?time|verification|authenticator|code/i;
+  let el = document.querySelector('input[autocomplete="one-time-code"]');
+  if (!el) {
+    el = [...document.querySelectorAll('input')].find(e =>
+      hint.test((e.name || '') + ' ' + (e.id || '') + ' ' +
+        (e.placeholder || '') + ' ' + (e.getAttribute('aria-label') || '')) &&
+      !['password', 'hidden', 'submit', 'checkbox', 'radio'].includes(
+        (e.type || '').toLowerCase()));
+  }
+  if (!el) {
+    // split-digit boxes: several maxlength=1 numeric inputs
+    const boxes = [...document.querySelectorAll(
+      'input[maxlength="1"], input[inputmode="numeric"]')].filter(e =>
+        !['password', 'hidden', 'submit'].includes((e.type || '').toLowerCase()));
+    if (boxes.length >= code.length) {
+      boxes.slice(0, code.length).forEach((b, i) => setVal(b, code[i]));
+      el = boxes[0];
+    } else {
+      return false;
+    }
+  } else {
+    setVal(el, code);
+  }
+  const form = el.closest && el.closest('form');
+  const scope = form || document;
+  const btn = scope.querySelector(
+    'button[type="submit"], input[type="submit"], button:not([type]), button');
+  if (btn) { btn.click(); return true; }
+  if (form) {
+    if (form.requestSubmit) form.requestSubmit(); else form.submit();
+  }
+  return true;
+}"#;
+
+/// Fill one field by CSS selector (--login-steps selector/value).
+const FILL_SELECTOR_JS: &str = r#"function (selector, value) {
+  const el = document.querySelector(selector);
+  if (!el) return false;
+  const proto = el.tagName === 'TEXTAREA'
+    ? window.HTMLTextAreaElement.prototype
+    : el.tagName === 'SELECT'
+      ? window.HTMLSelectElement.prototype
+      : window.HTMLInputElement.prototype;
+  const setter = Object.getOwnPropertyDescriptor(proto, 'value');
+  if (setter && setter.set) setter.set.call(el, value); else el.value = value;
+  el.dispatchEvent(new Event('input', {bubbles: true}));
+  el.dispatchEvent(new Event('change', {bubbles: true}));
+  return true;
+}"#;
+
+/// Click one element by CSS selector (--login-steps click_selector).
+const CLICK_SELECTOR_JS: &str = r#"function (selector) {
+  const el = document.querySelector(selector);
+  if (!el) return false;
+  el.click();
+  return true;
+}"#;
+
+/// Submit the (first) form on the page (--login-steps submit).
+const SUBMIT_JS: &str = r#"(() => {
+  const btn = document.querySelector(
+    'button[type="submit"], input[type="submit"]');
+  if (btn) { btn.click(); return true; }
+  const form = document.querySelector('form');
+  if (form) {
+    if (form.requestSubmit) form.requestSubmit(); else form.submit();
     return true;
   }
   return false;

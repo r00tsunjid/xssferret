@@ -86,6 +86,26 @@ pub fn stored_candidate_pages(urls: &[String], cap: usize) -> Vec<String> {
     out
 }
 
+/// Check pages for a stored-XSS re-fetch. Default: listing/admin-
+/// looking pages only (cap 10). `--stored-all-pages`: every discovered
+/// page (sitemap-wide -- the crawl pool already includes robots/
+/// sitemap seeds), deduped, static assets excluded, no cap.
+pub fn stored_check_pages(urls: &[String], all_pages: bool) -> Vec<String> {
+    if !all_pages {
+        return stored_candidate_pages(urls, 10);
+    }
+    let mut out: Vec<String> = Vec::new();
+    for u in urls {
+        if let Ok(parsed) = Url::parse(u) {
+            if is_static_asset(&parsed) { continue; }
+            if matches!(parsed.scheme(), "http" | "https") && !out.contains(u) {
+                out.push(u.clone());
+            }
+        }
+    }
+    out
+}
+
 /// Normalize user input: bare domain gets https://, bare host:port http://.
 pub fn normalize_target(input: &str) -> Result<Url, String> {
     let input = input.trim().trim_end_matches('/');
@@ -307,6 +327,16 @@ mod tests {
         assert_eq!(d.len(), 3, "{d:?}");
     }
     #[test]
+    fn stored_all_pages_is_sitemap_wide() {
+        let urls: Vec<String> = (0..50)
+            .map(|i| format!("https://e.com/page{i}"))
+            .chain(["https://e.com/app.js".into(), "https://e.com/page0".into()])
+            .collect();
+        let all = stored_check_pages(&urls, true);
+        assert_eq!(all.len(), 50, "{all:?}"); // deduped, .js excluded
+        assert!(stored_check_pages(&urls, false).len() <= 10);
+    }
+    #[test]
     fn stored_candidates() {
         let urls = vec!["https://e.com/admin/users".into(), "https://e.com/about".into(),
             "https://e.com/comments".into()];
@@ -338,14 +368,20 @@ pub async fn filter_live_urls(
     } else {
         (ordered, Vec::new())
     };
+    // bounded concurrency so --wayback-check-all (thousands of URLs)
+    // does not spawn thousands of simultaneous connections; the
+    // rate limiter still gates every request on top of this
+    let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(20));
     let mut set = tokio::task::JoinSet::new();
     for (i, u) in check.iter().enumerate() {
         let client = fetcher.client.clone();
         let cookie = fetcher.cookie.map(|s| s.to_string());
         let headers: Vec<String> = fetcher.headers.to_vec();
         let rate_limiter = fetcher.rate_limiter.clone();
+        let sem = sem.clone();
         let u = u.clone();
         set.spawn(async move {
+            let _permit = sem.acquire_owned().await.ok();
             let f = crate::crawler::Fetcher {
                 client: &client, cookie: cookie.as_deref(), headers: &headers, rate_limiter };
             let alive = match Url::parse(&u) {

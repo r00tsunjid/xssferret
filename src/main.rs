@@ -102,6 +102,13 @@ enum Cmd {
         #[arg(long)] username: Option<String>,
         /// Name of the env var holding the login password (never a CLI value)
         #[arg(long)] password_env: Option<String>,
+        /// Multi-step login JSON file (steps with env-named secrets;
+        /// see examples/login-steps.json)
+        #[arg(long)] login_steps: Option<String>,
+        /// Name of the env var holding the TOTP secret for MFA login
+        #[arg(long)] totp_env: Option<String>,
+        /// Also fetch cross-origin <script src> files for JS mining
+        #[arg(long)] allow_cross_origin_scripts: bool,
         /// Max BFS depth from the start URL
         #[arg(long)] depth: Option<usize>,
         /// Also crawl subdomains of the target host
@@ -122,6 +129,8 @@ enum Cmd {
     Dom {
         url: String,
         #[arg(long)] dynamic: bool,
+        /// Also fetch cross-origin <script src>/import chunks for taint tracking
+        #[arg(long)] allow_cross_origin_scripts: bool,
         #[arg(long)] chrome_path: Option<String>,
         #[arg(long)] cookie: Option<String>,
         #[arg(long = "header")] headers: Vec<String>,
@@ -140,8 +149,9 @@ enum Cmd {
         #[arg(long, default_value_t = 8000)] port: u16,
         /// POST each hit as JSON to this webhook (Slack/Discord/generic)
         #[arg(long)] webhook: Option<String>,
-        /// Expose the collector via a tunnel helper: cloudflared | ngrok
-        /// (spawned if installed; prints the public callback URL)
+        /// Expose the collector via a tunnel helper:
+        /// auto | cloudflared | ngrok | localtunnel (auto tries each
+        /// installed helper in that order; nothing is downloaded)
         #[arg(long)] tunnel: Option<String>,
     },
     /// One domain in, everything tested: deep crawl + robots/sitemap +
@@ -258,7 +268,7 @@ struct ScanArgs {
     /// Concurrent target scans (for --list)
     #[arg(long, default_value_t = 1)] threads: usize,
     /// Max requests/second across all threads (token bucket; 0 = unlimited).
-    /// Chrome page loads (verify/render/dynamic) count one token each.
+    /// Chrome subresources count too (CDP Fetch interception).
     #[arg(long, default_value_t = 0.0)] rate_limit: f64,
     /// Stored-XSS second-order check: inject marker+payload, then re-fetch
     /// the same URL and any --stored-url listing pages looking for it
@@ -270,6 +280,12 @@ struct ScanArgs {
     /// Extra host to re-check for --stored, e.g. admin.example.com
     /// (root + listing/admin paths on that host; repeatable)
     #[arg(long = "stored-host")] stored_hosts: Vec<String>,
+    /// Re-check EVERY discovered/sitemap page for --stored, not just
+    /// listing/admin-looking ones (sitemap-wide; more requests)
+    #[arg(long)] stored_all_pages: bool,
+    /// Also fetch cross-origin <script src>/import chunks for DOM
+    /// taint tracking (off by default: no silent third-party fetches)
+    #[arg(long)] allow_cross_origin_scripts: bool,
     /// (full) Render crawled pages in headless Chrome for post-JS links/forms
     #[arg(long)] render: bool,
     /// (full/domain) Scroll + click safe buttons/links while rendering
@@ -283,7 +299,13 @@ struct ScanArgs {
     #[arg(long)] username: Option<String>,
     /// Name of the env var holding the login password (never a CLI value)
     #[arg(long)] password_env: Option<String>,
-    /// Resolved login config (not a CLI flag; password from env)
+    /// Multi-step login JSON file (steps with env-named secrets;
+    /// see examples/login-steps.json)
+    #[arg(long)] login_steps: Option<String>,
+    /// Name of the env var holding the TOTP secret for MFA login
+    /// (base32 or otpauth:// URL; code filled after the password step)
+    #[arg(long)] totp_env: Option<String>,
+    /// Resolved login config (not a CLI flag; secrets from env)
     #[arg(skip)]
     login_config: Option<verify::LoginConfig>,
     /// Print per-target progress to stderr (domain/full)
@@ -324,6 +346,10 @@ struct DomainArgs {
     #[arg(long)] username: Option<String>,
     /// Name of the env var holding the login password (never a CLI value)
     #[arg(long)] password_env: Option<String>,
+    /// Multi-step login JSON file (steps with env-named secrets)
+    #[arg(long)] login_steps: Option<String>,
+    /// Name of the env var holding the TOTP secret for MFA login
+    #[arg(long)] totp_env: Option<String>,
     /// Verify findings in headless Chrome (payload must execute)
     #[arg(long)] verify: bool,
     #[arg(long, value_enum, default_value_t = Format::Text)] format: Format,
@@ -338,10 +364,16 @@ struct DomainArgs {
     #[arg(long)] stored: bool,
     /// Extra host to re-check for --stored (repeatable), e.g. admin.example.com
     #[arg(long = "stored-host")] stored_hosts: Vec<String>,
+    /// Re-check EVERY discovered/sitemap page for --stored
+    #[arg(long)] stored_all_pages: bool,
+    /// Also fetch cross-origin <script src>/import chunks for DOM taint
+    #[arg(long)] allow_cross_origin_scripts: bool,
     /// Skip the live pre-check that drops dead Wayback URLs
     #[arg(long)] no_wayback_check: bool,
     /// Max archived URLs to live-check (param'd first; rest kept unchecked)
-    #[arg(long, default_value_t = 300)] wayback_check_limit: usize,
+    #[arg(long, default_value_t = 1000)] wayback_check_limit: usize,
+    /// Live-check ALL archived URLs, however many (overrides the limit)
+    #[arg(long)] wayback_check_all: bool,
     /// Per-char survival classification on every finding (slower)
     #[arg(long)] per_char: bool,
     /// Encoder-bypass rotation when raw payloads are filtered
@@ -592,24 +624,66 @@ fn resolve_custom_payloads(raw: &[String], files: &[String], templates: &[String
     Ok(dedupe_exact(out))
 }
 
-/// Resolve --login-url/--username/--password-env. The password comes
-/// from the named environment variable ONLY -- never a CLI argument
-/// (shell history / process list) and never printed.
+/// Resolve login flags. Secrets come from named environment
+/// variables ONLY -- never CLI arguments (shell history / process
+/// list) and never printed. Three shapes:
+///   * classic: --login-url + --username + --password-env
+///   * classic + MFA: ... + --totp-env <ENV with base32 secret>
+///   * multi-step: --login-steps <JSON file> (see examples/login-steps.json)
 fn resolve_login(login_url: &Option<String>, username: &Option<String>,
-                 password_env: &Option<String>) -> Result<Option<verify::LoginConfig>> {
-    match (login_url, username, password_env) {
-        (None, None, None) => Ok(None),
-        (Some(url), Some(user), Some(env_name)) => {
-            let password = std::env::var(env_name).map_err(|_| anyhow::anyhow!(
-                "--password-env {env_name}: environment variable is not set                  (export {env_name}='...' first; the password is never taken from the CLI)"))?;
-            if password.is_empty() {
-                anyhow::bail!("--password-env {env_name}: environment variable is empty");
-            }
-            Ok(Some(verify::LoginConfig {
-                url: url.clone(), username: user.clone(), password }))
+                 password_env: &Option<String>, login_steps: &Option<String>,
+                 totp_env: &Option<String>)
+    -> Result<Option<verify::LoginConfig>> {
+    let env_secret = |name: &str, flag: &str| -> Result<String> {
+        let v = std::env::var(name).map_err(|_| anyhow::anyhow!(
+            "{flag} {name}: environment variable is not set \
+             (export {name}='...' first; secrets are never taken from the CLI)"))?;
+        if v.is_empty() {
+            anyhow::bail!("{flag} {name}: environment variable is empty");
         }
+        Ok(v)
+    };
+    let totp_secret = match totp_env {
+        Some(name) => {
+            let secret = env_secret(name, "--totp-env")?;
+            // validate now so a bad secret fails fast, not mid-login
+            verify::decode_totp_secret(&secret)
+                .map_err(|e| anyhow::anyhow!("--totp-env {name}: {e}"))?;
+            Some(secret)
+        }
+        None => None,
+    };
+    if let Some(path) = login_steps {
+        let text = std::fs::read_to_string(path)
+            .with_context(|| format!("reading --login-steps {path}"))?;
+        let steps = verify::parse_login_steps(&text).map_err(anyhow::Error::msg)?;
+        return Ok(Some(verify::LoginConfig {
+            url: login_url.clone().unwrap_or_default(),
+            username: username.clone().unwrap_or_default(),
+            password: String::new(),
+            steps,
+            totp_secret,
+        }));
+    }
+    match (login_url, username, password_env) {
+        (None, None, None) => {
+            if totp_secret.is_some() {
+                anyhow::bail!(
+                    "--totp-env needs a login: add --login-url/--username/--password-env \
+                     or --login-steps");
+            }
+            Ok(None)
+        }
+        (Some(url), Some(user), Some(env_name)) => Ok(Some(verify::LoginConfig {
+            url: url.clone(),
+            username: user.clone(),
+            password: env_secret(env_name, "--password-env")?,
+            steps: Vec::new(),
+            totp_secret,
+        })),
         _ => anyhow::bail!(
-            "login needs all three: --login-url <url> --username <user>              --password-env <ENV_VAR_NAME>"),
+            "login needs all three: --login-url <url> --username <user> \
+             --password-env <ENV_VAR_NAME> (or --login-steps <file>)"),
     }
 }
 
@@ -642,9 +716,11 @@ async fn scan_url(client: &reqwest::Client, raw: &str, args: &ScanArgs) -> UrlRe
             for (origin, code, src) in dom::extract_scripts(&r.body) {
                 match (code, src) {
                     (Some(code), _) => scripts.push((origin, code)),
-                    (None, Some(src)) if fetched < 15 => {
+                    (None, Some(src)) if fetched < 25 => {
                         if let Ok(abs) = base.join(&src) {
-                            if abs.host_str() == base.host_str() {
+                            if same_origin(&abs, &base)
+                                || (args.allow_cross_origin_scripts
+                                    && matches!(abs.scheme(), "http" | "https")) {
                                 if let Ok(js) = fetch(client, &abs, args).await {
                                     scripts.push((abs.to_string(), js.body));
                                     fetched += 1;
@@ -656,8 +732,10 @@ async fn scan_url(client: &reqwest::Client, raw: &str, args: &ScanArgs) -> UrlRe
                 }
             }
             // Follow dynamic import() / static import chunks (SPA route
-            // code) same-origin, two rounds, so lazily-loaded sinks are
-            // taint-tracked cross-file with the rest.
+            // code), two rounds, so lazily-loaded sinks are
+            // taint-tracked cross-file with the rest. Same-origin by
+            // default; cross-origin chunks only with
+            // --allow-cross-origin-scripts.
             let mut seen_chunks: std::collections::BTreeSet<String> =
                 scripts.iter().map(|(o, _)| o.clone()).collect();
             for _round in 0..2 {
@@ -666,16 +744,18 @@ async fn scan_url(client: &reqwest::Client, raw: &str, args: &ScanArgs) -> UrlRe
                     let from = Url::parse(origin).unwrap_or_else(|_| base.clone());
                     for imp in dom::dynamic_imports(code) {
                         if let Ok(abs) = from.join(&imp) {
-                            if abs.host_str() == base.host_str()
+                            if (same_origin(&abs, &base)
+                                || (args.allow_cross_origin_scripts
+                                    && matches!(abs.scheme(), "http" | "https")))
                                 && seen_chunks.insert(abs.to_string()) {
                                 want.push(abs);
                             }
                         }
                     }
                 }
-                if want.is_empty() || fetched >= 30 { break; }
+                if want.is_empty() || fetched >= 40 { break; }
                 for abs in want {
-                    if fetched >= 30 { break; }
+                    if fetched >= 40 { break; }
                     if let Ok(js) = fetch(client, &abs, args).await {
                         scripts.push((abs.to_string(), js.body));
                         fetched += 1;
@@ -905,6 +985,19 @@ async fn stored_check(
         });
     }
     out
+}
+
+/// Same origin = same scheme + host + port (a different port is a
+/// different origin, e.g. a CDN/dev server on localhost:other-port).
+fn same_origin(a: &Url, b: &Url) -> bool {
+    let port = |u: &Url| u.port().or(match u.scheme() {
+        "http" | "ws" => Some(80),
+        "https" | "wss" => Some(443),
+        _ => None,
+    });
+    a.scheme() == b.scheme()
+        && a.host_str() == b.host_str()
+        && port(a) == port(b)
 }
 
 fn snippet_around(body: &str, needle: &str) -> String {
@@ -1274,13 +1367,30 @@ fn form_target_url(form: &crawler::Form) -> Option<String> {
     Some(u.to_string())
 }
 
-/// If --stored with no --stored-url, auto-discover listing/admin pages
-/// from crawl results and use them as stored check pages.
+/// Stored check-page discovery. Default: listing/admin-looking pages
+/// from the crawl (cap 10) when no --stored-url was given.
+/// `--stored-all-pages`: EVERY discovered page (the crawl pool
+/// includes robots/sitemap seeds, so this is sitemap-wide), merged
+/// with any explicit --stored-url pages.
 fn stored_autodiscover(scan: &mut ScanArgs, crawl: &crawler::CrawlReport) {
-    if scan.stored && scan.stored_urls.is_empty() {
-        let mut pool = crawl.discovered_urls.clone();
-        pool.extend(crawl.in_scope_urls.iter().cloned());
-        scan.stored_urls = domain::stored_candidate_pages(&pool, 10);
+    if !scan.stored {
+        return;
+    }
+    let mut pool = crawl.discovered_urls.clone();
+    pool.extend(crawl.in_scope_urls.iter().cloned());
+    pool.extend(crawl.pages_visited.iter().map(|pg| pg.url.clone()));
+    if scan.stored_all_pages {
+        let mut pages = domain::stored_check_pages(&pool, true);
+        for u in &scan.stored_urls {
+            if !pages.contains(u) {
+                pages.push(u.clone());
+            }
+        }
+        scan.stored_urls = pages;
+        eprintln!("{} --stored-all-pages: re-checking {} discovered/sitemap page(s)",
+            ui::e_tag("stored"), scan.stored_urls.len());
+    } else if scan.stored_urls.is_empty() {
+        scan.stored_urls = domain::stored_check_pages(&pool, false);
         if !scan.stored_urls.is_empty() {
             eprintln!("{} auto-discovered {} listing/admin check page(s): {:?}",
                 ui::e_tag("stored"), scan.stored_urls.len(), scan.stored_urls);
@@ -1357,7 +1467,8 @@ async fn run_domain(args: DomainArgs) -> Result<()> {
     let custom_payloads = resolve_custom_payloads(
         &args.payload, &args.payload_file, &args.payload_template,
         args.blind.as_deref())?;
-    let login_config = resolve_login(&args.login_url, &args.username, &args.password_env)?;
+    let login_config = resolve_login(&args.login_url, &args.username,
+        &args.password_env, &args.login_steps, &args.totp_env)?;
     if !custom_payloads.is_empty() {
         eprintln!("{} custom payloads: {} loaded (tried before built-ins)", ui::e_tag("*"), custom_payloads.len());
     }
@@ -1374,18 +1485,27 @@ async fn run_domain(args: DomainArgs) -> Result<()> {
         eprintln!("    {} {} archived URL(s)", ui::e_tag("OK"), wb.len());
         // Drop dead archive URLs (404/410/unreachable) before they
         // waste crawl budget; param'd URLs are checked first.
+        let check_limit = if args.wayback_check_all {
+            usize::MAX
+        } else {
+            args.wayback_check_limit
+        };
         let wb = if args.no_wayback_check || wb.is_empty() {
             wb
         } else {
             let (kept, dead) = domain::filter_live_urls(
-                &fetcher, wb, args.wayback_check_limit).await;
+                &fetcher, wb, check_limit).await;
             drep.wayback_dead_filtered = dead;
             if dead > 0 {
                 eprintln!("    {} {dead} dead archived URL(s) filtered by live pre-check",
                     ui::e_tag("warn"));
                 drep.notes.push(format!(
-                    "wayback live pre-check dropped {dead} dead URL(s) (checked up to {})",
-                    args.wayback_check_limit));
+                    "wayback live pre-check dropped {dead} dead URL(s) ({})",
+                    if args.wayback_check_all {
+                        "all archived URLs checked".to_string()
+                    } else {
+                        format!("checked up to {}", args.wayback_check_limit)
+                    }));
             }
             kept
         };
@@ -1417,6 +1537,7 @@ async fn run_domain(args: DomainArgs) -> Result<()> {
         render: render_opts,
         extra_seeds: seeds,
         progress: true,
+        allow_cross_origin_scripts: args.allow_cross_origin_scripts,
     }).await;
     if let Some(note) = &crawl.render_note { drep.notes.push(note.clone()); }
     drep.crawled_pages = crawl.pages_visited.len();
@@ -1455,7 +1576,7 @@ async fn run_domain(args: DomainArgs) -> Result<()> {
         // Non-reflecting params: stored/blind marker pass. Runs when
         // --stored or a blind callback is in play (it plants markers).
         if args.stored || args.blind.is_some() {
-            let check_pages = domain::stored_candidate_pages(&all_urls, 10);
+            let check_pages = domain::stored_check_pages(&all_urls, args.stored_all_pages);
             let (st_targets, st_found) = domain::discover_params_stored(
                 &fetcher, &all_urls, &check_pages, 60, args.blind.as_deref()).await;
             let confirmed = st_found.iter().filter(|f| f.ends_with("(stored)")).count();
@@ -1541,10 +1662,14 @@ async fn run_domain(args: DomainArgs) -> Result<()> {
         rate_limit: args.rate_limit, stored: args.stored,
         stored_urls: Vec::new(), stored_wait: 0,
         stored_hosts: args.stored_hosts.clone(),
+        stored_all_pages: args.stored_all_pages,
+        allow_cross_origin_scripts: args.allow_cross_origin_scripts,
         render: args.render, render_interact: args.render_interact,
         render_type: args.render_type,
         login_url: args.login_url.clone(), username: args.username.clone(),
-        password_env: args.password_env.clone(), login_config: login_config.clone(),
+        password_env: args.password_env.clone(),
+        login_steps: args.login_steps.clone(), totp_env: args.totp_env.clone(),
+        login_config: login_config.clone(),
         progress: true, rate_limiter: rate_limiter.clone(),
         format: args.format.clone(), output: args.output.clone(),
     };
@@ -1612,19 +1737,21 @@ async fn main() -> Result<()> {
         ui::print_startup_banner(cli.no_banner);
     }
     match cli.cmd {
-        Cmd::Crawl { url, max_pages, cookie, headers, timeout, render, render_interact, render_type, login_url, username, password_env, depth, include_subdomains, chrome_path, rate_limit, format, output, urls_out, no_urls_out, urls_only } => {
+        Cmd::Crawl { url, max_pages, cookie, headers, timeout, render, render_interact, render_type, login_url, username, password_env, login_steps, totp_env, allow_cross_origin_scripts, depth, include_subdomains, chrome_path, rate_limit, format, output, urls_out, no_urls_out, urls_only } => {
             let client = make_client(timeout)?;
             let start = Url::parse(&url).context("bad URL")?;
             let fetcher = crawler::Fetcher { client: &client, cookie: cookie.as_deref(), headers: &headers,
                 rate_limiter: ratelimit::RateLimiter::new(rate_limit) };
-            let login_config = resolve_login(&login_url, &username, &password_env)?;
+            let login_config = resolve_login(&login_url, &username, &password_env,
+                &login_steps, &totp_env)?;
             let render_opts = (render || render_interact || render_type
                 || login_config.is_some()).then(|| crawler::RenderOpts {
                 chrome_path, timeout: Duration::from_secs(timeout),
                 interact: render_interact, type_text: render_type, login: login_config });
             let crawl = crawler::crawl_opts(&fetcher, &start, crawler::CrawlOpts {
                 max_pages, max_depth: depth, include_subdomains,
-                render: render_opts, extra_seeds: Vec::new(), progress: false }).await;
+                render: render_opts, extra_seeds: Vec::new(), progress: false,
+                allow_cross_origin_scripts }).await;
             if let Some(note) = &crawl.render_note { eprintln!("{}", ui::e_dim(&format!("note: {note}"))); }
             if !no_urls_out {
                 let mut urls: Vec<String> = vec![start.to_string()];
@@ -1659,7 +1786,7 @@ async fn main() -> Result<()> {
             }
             Ok(())
         }
-        Cmd::Dom { url, dynamic, chrome_path, cookie, headers, timeout, format, output } => {
+        Cmd::Dom { url, dynamic, allow_cross_origin_scripts, chrome_path, cookie, headers, timeout, format, output } => {
             let client = make_client(timeout)?;
             let mut args = ScanArgs {
                 url: Some(url.clone()), list: None, param: None, blind: None,
@@ -1672,8 +1799,10 @@ async fn main() -> Result<()> {
                 encoders: false, dynamic_dom: dynamic, threads: 1,
                 rate_limit: 0.0, stored: false, stored_urls: Vec::new(),
                 stored_wait: 0, stored_hosts: Vec::new(),
+                stored_all_pages: false, allow_cross_origin_scripts,
                 render: false, render_interact: false, render_type: false,
-                login_url: None, username: None, password_env: None, login_config: None,
+                login_url: None, username: None, password_env: None,
+                login_steps: None, totp_env: None, login_config: None,
                 progress: false, rate_limiter: None,
                 format: format.clone(), output: output.clone(),
             };
@@ -1699,7 +1828,8 @@ async fn main() -> Result<()> {
         Cmd::Domain(args) => run_domain(args).await,
         Cmd::Full { url, max_pages, max_scan_targets, mut scan } => {
             scan.login_config = resolve_login(
-                &scan.login_url, &scan.username, &scan.password_env)?;
+                &scan.login_url, &scan.username, &scan.password_env,
+                &scan.login_steps, &scan.totp_env)?;
             scan.custom_payloads = resolve_custom_payloads(
                 &scan.payload, &scan.payload_file, &scan.payload_template,
                 scan.blind.as_deref())?;
@@ -1717,7 +1847,9 @@ async fn main() -> Result<()> {
                 type_text: scan.render_type,
                 login: scan.login_config.clone() });
             let crawl = crawler::crawl_opts(&fetcher, &start, crawler::CrawlOpts {
-                max_pages, render: render_opts, progress: true, ..Default::default() }).await;
+                max_pages, render: render_opts, progress: true,
+                allow_cross_origin_scripts: scan.allow_cross_origin_scripts,
+                ..Default::default() }).await;
             stored_autodiscover(&mut scan, &crawl);
             println!("{} {} pages ({} rendered), {} forms, {} JS endpoints", ui::tag("+"),
                 crawl.pages_visited.len(), crawl.rendered_pages,
@@ -1807,7 +1939,8 @@ async fn main() -> Result<()> {
         }
         Cmd::Scan(mut args) => {
             args.login_config = resolve_login(
-                &args.login_url, &args.username, &args.password_env)?;
+                &args.login_url, &args.username, &args.password_env,
+                &args.login_steps, &args.totp_env)?;
             args.custom_payloads = resolve_custom_payloads(
                 &args.payload, &args.payload_file, &args.payload_template,
                 args.blind.as_deref())?;
@@ -1839,14 +1972,22 @@ async fn main() -> Result<()> {
                 anyhow::bail!("give a URL or --list <file>");
             }
             let client = make_client(args.timeout)?;
-            if args.stored && args.stored_urls.is_empty() {
+            if args.stored && (args.stored_urls.is_empty() || args.stored_all_pages) {
                 if let Some(first) = urls.first().and_then(|u| Url::parse(u).ok()) {
-                    eprintln!("{} auto-discovering listing/admin pages from crawl...", ui::e_tag("stored"));
+                    eprintln!("{} {} from crawl...", ui::e_tag("stored"),
+                        if args.stored_all_pages {
+                            "discovering ALL sitemap/crawl pages for stored re-check"
+                        } else {
+                            "auto-discovering listing/admin pages"
+                        });
                     let fetcher = crawler::Fetcher { client: &client,
                         cookie: args.cookie.as_deref(), headers: &args.headers,
                         rate_limiter: args.rate_limiter.clone() };
                     let crawl = crawler::crawl_opts(&fetcher, &first, crawler::CrawlOpts {
-                        max_pages: 60, max_depth: Some(3), ..Default::default() }).await;
+                        max_pages: if args.stored_all_pages { 500 } else { 60 },
+                        max_depth: Some(if args.stored_all_pages { 6 } else { 3 }),
+                        allow_cross_origin_scripts: args.allow_cross_origin_scripts,
+                        ..Default::default() }).await;
                     stored_autodiscover(&mut args, &crawl);
                 }
             }

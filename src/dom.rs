@@ -77,13 +77,18 @@ pub fn grep(body: &str) -> Vec<DomHit> {
 
 // ---- Advanced static DOM scan: taint tracking ----
 //
-// Heuristic (no full JS AST), but follows: reassignment + `+=`, string
-// concat, template literals (`${x}`), array/object member assignment
-// (`a[0]=`, `o.x=`, `a.push(x)`), destructuring, function parameters and
-// return values (same-script functions), closures capturing tainted
-// outer variables, and known sanitizers (DOMPurify.sanitize, escapeHtml,
-// encodeURIComponent, ...) which clear taint. Cross-file/framework
-// internals still need --dynamic.
+// AST-ish heuristic (a real tokenizer, not a full JS AST): comments,
+// string contents and regex literals are blanked before analysis (so a
+// sink mentioned in a comment/string/regex is not a finding), template
+// literal `${...}` expressions are kept as code, and statements are
+// split respecting (), [] and {} nesting. Follows: reassignment +
+// `+=`/`||=`/`&&=`/`??=`, multi-declarator `let a=.., b=..`, string
+// concat, template literals, optional chaining, array/object member
+// assignment (`a[0]=`, `o.x=`, `a.push(x)`), destructuring (incl. in
+// parameters), function/class/object-method parameters and return
+// values, closures capturing tainted outer variables, and known
+// sanitizers (DOMPurify.sanitize, escapeHtml, encodeURIComponent, ...)
+// which clear taint. Minified/framework internals still need --dynamic.
 
 #[derive(Debug, Serialize, Clone)]
 pub struct DomFinding {
@@ -109,6 +114,9 @@ const SOURCE_PATTERNS: &[&str] = &[
     "document.cookie", "URLSearchParams",
     // framework router sources (Vue Router / React Router / Next)
     "route.query", "route.params", "route.hash", "useSearchParams",
+    // optional-chaining spellings of the same sources
+    "location?.hash", "location?.search", "location?.href",
+    "document?.referrer", "route?.query", "route?.params",
     "searchParams.get", "window.location", "document.location",
 ];
 const SANITIZERS: &[&str] = &[
@@ -155,9 +163,212 @@ fn brace_match(code: &str, open: usize) -> usize {
 }
 
 fn parse_params(s: &str) -> Vec<String> {
-    s.split(',').map(|p| p.trim().split('=').next().unwrap_or("").trim()
-        .trim_start_matches("...").to_string())
-        .filter(|p| is_ident(p)).collect()
+    // split at top-level commas only (defaults / destructuring nest)
+    let mut parts: Vec<String> = Vec::new();
+    let (mut depth, mut cur) = (0i32, String::new());
+    for c in s.chars() {
+        match c {
+            '(' | '[' | '{' => { depth += 1; cur.push(c); }
+            ')' | ']' | '}' => { depth -= 1; cur.push(c); }
+            ',' if depth == 0 => { parts.push(std::mem::take(&mut cur)); }
+            _ => cur.push(c),
+        }
+    }
+    if !cur.trim().is_empty() { parts.push(cur); }
+    let mut out: Vec<String> = Vec::new();
+    for part in parts {
+        let part = part.trim().trim_start_matches("...");
+        let part = part.split('=').next().unwrap_or("").trim();
+        if (part.starts_with('{') && part.ends_with('}'))
+            || (part.starts_with('[') && part.ends_with(']'))
+        {
+            // destructured parameter: every bound name is a parameter
+            for piece in part[1..part.len() - 1].split(',') {
+                let name = piece.split(':').last().unwrap_or("")
+                    .split('=').next().unwrap_or("").trim()
+                    .trim_start_matches("...");
+                if is_ident(name) && !out.contains(&name.to_string()) {
+                    out.push(name.to_string());
+                }
+            }
+        } else if is_ident(part) {
+            out.push(part.to_string());
+        }
+    }
+    out
+}
+
+/// Blank comments, string contents and regex literals (preserving byte
+/// length and newlines, so offsets/line numbers stay valid), while
+/// keeping template-literal `${...}` expressions as code. This is the
+/// tokenizer pass that stops `// el.innerHTML = location.hash` in a
+/// comment, `"innerHTML"` in a string, or /innerHTML/ in a regex from
+/// being reported as a sink/source.
+pub fn strip_non_code(code: &str) -> String {
+    let bytes = code.as_bytes();
+    let mut out: Vec<u8> = bytes.to_vec();
+    let blank = |out: &mut Vec<u8>, i: usize| {
+        if out[i] != b'\n' { out[i] = b' '; }
+    };
+    // Can a `/` here start a regex? Only after an operator/opening
+    // token or a keyword like return -- after a value it is division.
+    let regex_allowed = |out: &[u8], mut i: usize| -> bool {
+        while i > 0 && matches!(out[i - 1], b' ' | b'\t' | b'\n' | b'\r') { i -= 1; }
+        if i == 0 { return true; }
+        let prev = out[i - 1];
+        if matches!(prev, b'(' | b',' | b'=' | b':' | b'[' | b'!' | b'&' | b'|'
+            | b'?' | b'{' | b'}' | b';' | b'+' | b'-' | b'*' | b'%' | b'<' | b'>'
+            | b'^' | b'~') {
+            return true;
+        }
+        if prev.is_ascii_alphanumeric() || prev == b'_' || prev == b'$' {
+            let mut s = i - 1;
+            while s > 0 && (out[s - 1].is_ascii_alphanumeric()
+                || out[s - 1] == b'_' || out[s - 1] == b'$') { s -= 1; }
+            let word = std::str::from_utf8(&out[s..i]).unwrap_or("");
+            return matches!(word, "return" | "typeof" | "case" | "in" | "of"
+                | "new" | "delete" | "void" | "instanceof" | "yield" | "await"
+                | "else" | "do");
+        }
+        false
+    };
+    // stack of template-literal brace depths: Some(d) = inside ${} of a
+    // template at brace depth d; the matching } returns to template text
+    let mut tmpl: Vec<i32> = Vec::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let c = bytes[i];
+        let in_tmpl_text = tmpl.last().map(|d| *d < 0).unwrap_or(false);
+        if in_tmpl_text {
+            // template literal text: blank until ` or ${
+            if c == b'\\' && i + 1 < bytes.len() {
+                blank(&mut out, i); blank(&mut out, i + 1); i += 2; continue;
+            }
+            if c == b'`' {
+                tmpl.pop(); i += 1; continue;
+            }
+            if c == b'$' && bytes.get(i + 1) == Some(&b'{') {
+                if let Some(d) = tmpl.last_mut() { *d = 0; }
+                i += 2; continue;
+            }
+            blank(&mut out, i); i += 1; continue;
+        }
+        match c {
+            b'/' if bytes.get(i + 1) == Some(&b'/') => {
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    blank(&mut out, i); i += 1;
+                }
+            }
+            b'/' if bytes.get(i + 1) == Some(&b'*') => {
+                blank(&mut out, i); blank(&mut out, i + 1); i += 2;
+                while i < bytes.len()
+                    && !(bytes[i] == b'*' && bytes.get(i + 1) == Some(&b'/')) {
+                    blank(&mut out, i); i += 1;
+                }
+                if i < bytes.len() {
+                    blank(&mut out, i);
+                    if i + 1 < bytes.len() { blank(&mut out, i + 1); }
+                    i += 2;
+                }
+            }
+            b'/' if regex_allowed(&out, i) => {
+                // regex literal: blank through the closing / (not in [])
+                let mut j = i + 1;
+                let mut in_class = false;
+                let mut closed = false;
+                while j < bytes.len() && bytes[j] != b'\n' {
+                    match bytes[j] {
+                        b'\\' => { j += 2; continue; }
+                        b'[' => in_class = true,
+                        b']' => in_class = false,
+                        b'/' if !in_class => { closed = true; break; }
+                        _ => {}
+                    }
+                    j += 1;
+                }
+                if closed {
+                    for k in i..=j { blank(&mut out, k); }
+                    i = j + 1;
+                    while i < bytes.len() && bytes[i].is_ascii_alphabetic() {
+                        blank(&mut out, i); i += 1; // flags
+                    }
+                } else {
+                    i += 1; // was division after all
+                }
+            }
+            b'\'' | b'"' => {
+                let q = c;
+                i += 1;
+                while i < bytes.len() && bytes[i] != q && bytes[i] != b'\n' {
+                    if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                        blank(&mut out, i); blank(&mut out, i + 1); i += 2;
+                    } else {
+                        blank(&mut out, i); i += 1;
+                    }
+                }
+                i += 1; // closing quote (or newline/EOF)
+            }
+            b'`' => { tmpl.push(-1); i += 1; }
+            b'{' => {
+                if let Some(d) = tmpl.last_mut() { if *d >= 0 { *d += 1; } }
+                i += 1;
+            }
+            b'}' => {
+                if let Some(d) = tmpl.last_mut() {
+                    if *d == 0 { *d = -1; } else if *d > 0 { *d -= 1; }
+                }
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Split code into (line, statement) pairs on `;` at nesting depth 0
+/// (so `for (let i = 0; i < n; i++)` stays one statement and multi-line
+/// chains stay together), tracking the 1-based start line.
+fn split_statements(code: &str) -> Vec<(usize, String)> {
+    let mut out: Vec<(usize, String)> = Vec::new();
+    let (mut depth, mut line, mut stmt_line) = (0i32, 1usize, 1usize);
+    let mut cur = String::new();
+    for c in code.chars() {
+        match c {
+            '\n' => {
+                line += 1;
+                if cur.trim().is_empty() { stmt_line = line; }
+                cur.push(' ');
+            }
+            '(' | '[' => { depth += 1; cur.push(c); }
+            ')' | ']' => { depth -= 1; cur.push(c); }
+            ';' if depth <= 0 => {
+                let stmt = cur.trim().to_string();
+                if !stmt.is_empty() { out.push((stmt_line, stmt)); }
+                cur = String::new();
+                stmt_line = line;
+            }
+            _ => {
+                if cur.trim().is_empty() && !c.is_whitespace() { stmt_line = line; }
+                cur.push(c);
+            }
+        }
+    }
+    let stmt = cur.trim().to_string();
+    if !stmt.is_empty() { out.push((stmt_line, stmt)); }
+    out
+}
+
+/// Split a multi-declarator statement (`let a = x, b = y`) at top-level
+/// commas; returns the individual declarator statements.
+fn split_declarators(stmt: &str) -> Vec<String> {
+    let trimmed = stmt.trim_start();
+    let kw = ["var ", "let ", "const "].iter()
+        .find(|k| trimmed.starts_with(**k));
+    let Some(kw) = kw else { return vec![stmt.to_string()] };
+    let rest = &trimmed[kw.len()..];
+    let parts = split_args(rest);
+    if parts.len() <= 1 { return vec![stmt.to_string()]; }
+    parts.into_iter().map(|p| format!("{kw}{p}")).collect()
 }
 
 fn collect_returns(body: &str) -> Vec<String> {
@@ -245,6 +456,63 @@ fn collect_functions(code: &str) -> Vec<FuncDef> {
                 start: arrow, end });
         }
         pos = arrow + 2;
+    }
+    // class / object methods: `name(params) { ... }` (also async /
+    // static / get / set prefixes), e.g. `class V { show(v){...} }`,
+    // `const o = { render(v) { ... } }`
+    let bytes = code.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if !(bytes[i].is_ascii_alphabetic() || bytes[i] == b'_' || bytes[i] == b'$') {
+            i += 1; continue;
+        }
+        let s0 = i;
+        while i < bytes.len()
+            && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] == b'$') {
+            i += 1;
+        }
+        let name = &code[s0..i];
+        if matches!(name, "if" | "for" | "while" | "switch" | "catch" | "return"
+            | "function" | "else" | "do" | "new" | "typeof" | "await" | "yield") {
+            continue;
+        }
+        // must be preceded by { , ; } or a method prefix keyword
+        let before = code[..s0].trim_end();
+        let prev_ok = before.is_empty()
+            || before.ends_with(['{', ',', ';', '}'])
+            || ["async", "static", "get", "set", "public", "private"]
+                .iter().any(|k| before.ends_with(k));
+        if !prev_ok { continue; }
+        let mut j = i;
+        while j < bytes.len() && bytes[j].is_ascii_whitespace() { j += 1; }
+        if j >= bytes.len() || bytes[j] != b'(' { continue; }
+        // match the parameter parens
+        let (mut depth, mut k) = (0i32, j);
+        while k < bytes.len() {
+            match bytes[k] {
+                b'(' => depth += 1,
+                b')' => { depth -= 1; if depth == 0 { break; } }
+                _ => {}
+            }
+            k += 1;
+        }
+        if k >= bytes.len() { continue; }
+        let mut m = k + 1;
+        while m < bytes.len() && bytes[m].is_ascii_whitespace() { m += 1; }
+        if m >= bytes.len() || bytes[m] != b'{' { continue; }
+        // `name(...) {` after `=`/`.`/`(` is a call + block, not a method;
+        // prev_ok already excludes those. Constructor counts too.
+        let body_close = brace_match(code, m);
+        if funcs.iter().any(|f| f.name == name && f.start == s0) { continue; }
+        let body = code[m + 1..body_close].to_string();
+        funcs.push(FuncDef {
+            returns: collect_returns(&body),
+            name: name.to_string(),
+            params: parse_params(&code[j + 1..k]),
+            body,
+            start: s0,
+            end: body_close,
+        });
     }
     funcs
 }
@@ -350,14 +618,15 @@ fn assignment(stmt: &str) -> Option<(Vec<String>, String, bool)> {
             let next = bytes.get(i + 1);
             if matches!(next, Some(b'=') | Some(b'>')) { i += 2; continue; }
             if i > 0 && matches!(bytes[i - 1], b'!' | b'<' | b'>' | b'=') { i += 1; continue; }
-            compound = i > 0 && bytes[i - 1] == b'+';
+            compound = i > 0 && matches!(bytes[i - 1], b'+' | b'|' | b'&' | b'?');
             eq = Some(i);
             break;
         }
         i += 1;
     }
     let eq = eq?;
-    let mut lhs = stmt[..eq].trim().trim_end_matches('+').trim();
+    let mut lhs = stmt[..eq].trim()
+        .trim_end_matches(['+', '|', '&', '?']).trim();
     for kw in ["var ", "let ", "const "] {
         if let Some(rest) = lhs.strip_prefix(kw) { lhs = rest.trim(); }
     }
@@ -410,13 +679,16 @@ fn assignment(stmt: &str) -> Option<(Vec<String>, String, bool)> {
 /// detection (CWE-346). Two passes: collect taint (incl. function
 /// param/return flow and closure captures), then scan sinks.
 pub fn taint_track(origin: &str, code: &str) -> Vec<DomFinding> {
+    // Tokenizer pass: comments / string contents / regex literals are
+    // blanked (same length + line numbers), template ${} kept as code.
+    let original = code;
+    let stripped = strip_non_code(code);
+    let code = stripped.as_str();
     let funcs = collect_functions(code);
-    // statements with line numbers (split lines on ';' heuristically)
     let mut stmts: Vec<(usize, String)> = Vec::new();
-    for (idx, line) in code.lines().enumerate() {
-        for part in line.split(';') {
-            let part = part.trim();
-            if !part.is_empty() { stmts.push((idx + 1, part.to_string())); }
+    for (line, stmt) in split_statements(code) {
+        for part in split_declarators(&stmt) {
+            stmts.push((line, part));
         }
     }
     let mut tainted: BTreeSet<String> = BTreeSet::new();
@@ -460,6 +732,7 @@ pub fn taint_track(origin: &str, code: &str) -> Vec<DomFinding> {
         if (tainted.len(), param_tainted.len()) == before { break; }
     }
 
+    let original_lines: Vec<&str> = original.lines().collect();
     let mut findings = Vec::new();
     for (idx, line) in code.lines().enumerate() {
         let has_sink = SINK_PATTERNS.iter().any(|s| line.contains(s))
@@ -501,12 +774,16 @@ pub fn taint_track(origin: &str, code: &str) -> Vec<DomFinding> {
         findings.push(DomFinding {
             script: origin.into(),
             line: idx + 1,
-            code: line.trim().chars().take(200).collect(),
+            code: original_lines.get(idx).copied().unwrap_or(line)
+                .trim().chars().take(200).collect(),
             confidence: confidence.into(),
             reason,
         });
     }
     // postMessage handler using event.data without event.origin check
+    // (original text: the 'message' event name is a string literal,
+    // which the tokenizer blanks)
+    let code = original;
     let mut search = 0;
     while let Some(rel) = code[search..].find("addEventListener") {
         let start = search + rel;
@@ -840,6 +1117,39 @@ mod taint_tests {
         assert!(imps.contains(&"./chunk-admin.js".to_string()), "{imps:?}");
         assert!(imps.contains(&"./helper.js".to_string()), "{imps:?}");
         assert!(imps.contains(&"/static/lazy.js".to_string()), "{imps:?}");
+    }
+    #[test]
+    fn tokenizer_ignores_comments_strings_regex() {
+        // sink/source only inside comment, string and regex: no high
+        let code = "// el.innerHTML = location.hash;\nconst s = \"el.innerHTML = location.hash\";\nconst re = /innerHTML|location\\.hash/;\nconst t = 'a;b'; el.textContent = t;";
+        assert!(high(code).is_empty(), "{:?}", taint_track("i", code));
+        // division is not a regex; real flow after it still tracked
+        let code2 = "var n = total / count / 2;\nvar h = location.hash;\nel.innerHTML = h + n;";
+        assert!(!high(code2).is_empty(), "{:?}", taint_track("i", code2));
+        // template literal text blanked, ${} expression kept
+        let code3 = "var h = location.hash;\nel.innerHTML = `literal innerHTML ${h} end`;";
+        assert!(!high(code3).is_empty(), "{:?}", taint_track("i", code3));
+        let code4 = "el.innerHTML = `static text only`;";
+        assert!(high(code4).is_empty(), "{:?}", taint_track("i", code4));
+    }
+    #[test]
+    fn methods_multideclarator_optional_chain() {
+        // class method param -> sink, tainted at call site
+        let code = "class V { show(v) { el.innerHTML = v; } }\nnew V().show(location.hash);";
+        let f = high(code);
+        assert!(f.iter().any(|x| x.reason.contains("parameter")), "{f:?}");
+        // object method
+        let code2 = "const o = { render(v) { el.innerHTML = v; } };\no.render(location.search);";
+        assert!(!high(code2).is_empty(), "{:?}", taint_track("i", code2));
+        // multi-declarator + optional chaining + ??=
+        let code3 = "let a = 'x', b = location?.hash;\nlet c; c ??= b;\nel.innerHTML = c;";
+        assert!(!high(code3).is_empty(), "{:?}", taint_track("i", code3));
+        // destructured parameter
+        let code4 = "function show({msg}) { el.innerHTML = msg; }\nshow({msg: location.hash});";
+        assert!(!high(code4).is_empty(), "{:?}", taint_track("i", code4));
+        // for-loop header semicolons don't break the statement split
+        let code5 = "var h = location.hash;\nfor (let i = 0; i < 3; i++) { el.innerHTML = h; }";
+        assert!(!high(code5).is_empty(), "{:?}", taint_track("i", code5));
     }
     #[test]
     fn sanitizer_and_clean_reassignment() {

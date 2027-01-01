@@ -64,6 +64,10 @@ pub struct CrawlOpts {
     /// Extra seed URLs (wayback / common paths / JS endpoints)
     pub extra_seeds: Vec<Url>,
     pub progress: bool,
+    /// Also fetch cross-origin <script src> files for JS endpoint
+    /// mining (--allow-cross-origin-scripts; off by default so a
+    /// scan never silently pulls third-party CDN code)
+    pub allow_cross_origin_scripts: bool,
 }
 
 /// Is `url` in scope for a crawl rooted at `root_host`?
@@ -402,9 +406,14 @@ pub async fn crawl_opts(f: &Fetcher<'_>, start: &Url, opts: CrawlOpts) -> CrawlR
                     js_endpoints.extend(crate::dom::dynamic_imports(&code));
                 } else if let Some(src) = src {
                     if let Ok(abs) = url.join(&src) {
-                        if scope(&abs) {
+                        if scope(&abs)
+                            || (opts.allow_cross_origin_scripts
+                                && matches!(abs.scheme(), "http" | "https"))
+                        {
                             if let Some((_, js, _)) = f.get(&abs).await {
                                 js_endpoints.extend(mine_js(&js));
+                                js_endpoints.extend(
+                                    crate::dom::dynamic_imports(&js));
                             }
                         }
                     }
