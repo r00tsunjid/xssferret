@@ -117,6 +117,16 @@ pub struct VerifyOutcome {
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct DomDynamicHit { pub sink: String, pub snippet: String, pub entry_point: String }
 
+/// Login form fill config (--login-url/--username/--password-env).
+/// The password is resolved from an environment variable by the CLI
+/// layer and is never printed or logged.
+#[derive(Debug, Clone)]
+pub struct LoginConfig {
+    pub url: String,
+    pub username: String,
+    pub password: String,
+}
+
 pub struct Verifier {
     browser: Browser,
     handler: tokio::task::JoinHandle<()>,
@@ -125,6 +135,10 @@ pub struct Verifier {
     /// --rate-limit also counts Chrome traffic (approximately -- a page
     /// load may fetch subresources, which are not individually counted).
     rate_limiter: Option<Arc<crate::ratelimit::RateLimiter>>,
+    /// Optional login performed once (first page) so authenticated
+    /// SPA routes render; session cookies persist in the browser.
+    login: Option<LoginConfig>,
+    logged_in: std::sync::atomic::AtomicBool,
 }
 
 impl Verifier {
@@ -186,11 +200,56 @@ impl Verifier {
             handler: handle,
             chrome_path: chrome_path.clone(),
             rate_limiter: None,
+            login: None,
+            logged_in: std::sync::atomic::AtomicBool::new(false),
         })
     }
 
     pub fn set_rate_limiter(&mut self, rl: Option<Arc<crate::ratelimit::RateLimiter>>) {
         self.rate_limiter = rl;
+    }
+
+    pub fn set_login(&mut self, login: Option<LoginConfig>) {
+        self.login = login;
+    }
+
+    /// Fill + submit the login form once, on `page`, before the real
+    /// navigation. Best-effort: failures are noted on stderr and the
+    /// caller proceeds (cookie/header auth may still apply). The
+    /// password value is only ever sent to the page, never logged.
+    async fn maybe_login(&self, page: &chromiumoxide::Page, timeout: Duration) {
+        let Some(login) = &self.login else { return };
+        if self.logged_in.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            return; // already attempted; cookies persist in this browser
+        }
+        let nav = tokio::time::timeout(timeout, page.goto(login.url.as_str())).await;
+        if !matches!(nav, Ok(Ok(_))) {
+            eprintln!("{} login page did not load ({}); continuing without login",
+                crate::ui::e_tag("warn"), login.url);
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(800)).await;
+        // JSON-escaped literals: credentials never break out of the JS
+        // string, and are never interpolated into log output.
+        let js = format!(
+            "({})({}, {})",
+            LOGIN_JS,
+            serde_json::to_string(&login.username).unwrap_or_else(|_| "\"\"".into()),
+            serde_json::to_string(&login.password).unwrap_or_else(|_| "\"\"".into()),
+        );
+        let filled = page.evaluate(js.as_str()).await
+            .ok().and_then(|r| r.into_value::<bool>().ok()).unwrap_or(false);
+        if filled {
+            tokio::time::sleep(Duration::from_millis(1500)).await;
+            let here = page.evaluate("location.href").await
+                .ok().and_then(|r| r.into_value::<String>().ok())
+                .unwrap_or_default();
+            eprintln!("{} login submitted for user '{}' (now at {})",
+                crate::ui::e_tag("OK"), login.username, here);
+        } else {
+            eprintln!("{} no login form fields found at {}; continuing without login",
+                crate::ui::e_tag("warn"), login.url);
+        }
     }
 
     async fn throttle(&self) {
@@ -309,6 +368,7 @@ impl Verifier {
             };
         }
 
+        self.maybe_login(&page, timeout).await;
         let nav = tokio::time::timeout(timeout, page.goto(url)).await;
         let nav_note = match nav {
             Ok(Ok(_)) => None,
@@ -416,6 +476,7 @@ impl Verifier {
             self.throttle().await;
             let page = self.browser.new_page("about:blank").await
                 .map_err(|e| format!("could not open page: {e}"))?;
+            self.maybe_login(&page, timeout).await;
             let _ = page.evaluate_on_new_document(init.as_str()).await;
             let target = format!("{base}{suffix}");
             let _ = tokio::time::timeout(timeout, page.goto(target.as_str())).await;
@@ -460,6 +521,22 @@ impl Verifier {
         timeout: Duration,
         interact: bool,
     ) -> Result<String, String> {
+        self.render_page_opts(url, cookie, headers, timeout, interact, false).await
+    }
+
+    /// Full render: optional login (once), optional scroll/click
+    /// interaction, optional typing into search/text fields + safe
+    /// form fill (`type_text`, --render-type) so search-suggestion
+    /// and form-gated routes/forms surface in the returned DOM.
+    pub async fn render_page_opts(
+        &self,
+        url: &str,
+        cookie: Option<&str>,
+        headers: &[String],
+        timeout: Duration,
+        interact: bool,
+        type_text: bool,
+    ) -> Result<String, String> {
         self.throttle().await;
         let page = self.browser.new_page("about:blank").await
             .map_err(|e| format!("could not open page: {e}"))?;
@@ -494,6 +571,7 @@ impl Verifier {
                 }
             });
         }
+        self.maybe_login(&page, timeout).await;
         let nav = tokio::time::timeout(timeout, page.goto(url)).await;
         match nav {
             Ok(Ok(_)) => {}
@@ -506,6 +584,14 @@ impl Verifier {
             let _ = page.evaluate(INTERACT_JS).await;
             tokio::time::sleep(Duration::from_millis(900)).await;
         }
+        if type_text {
+            // fill fields (search first), let suggestions/autocomplete
+            // render, then submit search forms only
+            let _ = page.evaluate(TYPE_JS).await;
+            tokio::time::sleep(Duration::from_millis(900)).await;
+            let _ = page.evaluate(SEARCH_SUBMIT_JS).await;
+            tokio::time::sleep(Duration::from_millis(900)).await;
+        }
         let html = page.evaluate("document.documentElement ? document.documentElement.outerHTML : ''")
             .await.ok()
             .and_then(|r| r.into_value::<String>().ok());
@@ -513,8 +599,8 @@ impl Verifier {
             Some(h) if !h.is_empty() => h,
             _ => page.content().await.map_err(|e| format!("could not read rendered DOM: {e}"))?,
         };
-        // SPA interaction may have changed the route; surface it as a link
-        if interact {
+        // SPA interaction/typing may have changed the route; surface it
+        if interact || type_text {
             if let Ok(r) = page.evaluate("location.href").await {
                 if let Ok(current) = r.into_value::<String>() {
                     if current != url && !current.is_empty() {
@@ -595,4 +681,109 @@ const INTERACT_JS: &str = r#"(() => {
   });
   window.scrollTo(0, 0);
   return clicked;
+})()"#;
+
+
+/// Fill + submit a login form: username-ish field (type=email/text or
+/// name/id/autocomplete hints), password field, then submit button /
+/// form.requestSubmit(). Returns true if both fields were filled.
+/// Values arrive as JSON string literals from Rust.
+const LOGIN_JS: &str = r#"function (user, pass) {
+  const setVal = (el, v) => {
+    const proto = el.tagName === 'TEXTAREA'
+      ? window.HTMLTextAreaElement.prototype : window.HTMLInputElement.prototype;
+    const setter = Object.getOwnPropertyDescriptor(proto, 'value');
+    if (setter && setter.set) setter.set.call(el, v); else el.value = v;
+    el.dispatchEvent(new Event('input', {bubbles: true}));
+    el.dispatchEvent(new Event('change', {bubbles: true}));
+  };
+  const pw = document.querySelector('input[type="password"]');
+  if (!pw) return false;
+  const form = pw.closest('form');
+  const scope = form || document;
+  let userEl = scope.querySelector(
+    'input[autocomplete="username"], input[autocomplete="email"], ' +
+    'input[type="email"], input[name*="user" i], input[name*="email" i], ' +
+    'input[id*="user" i], input[id*="email" i], input[name*="login" i]');
+  if (!userEl) {
+    userEl = [...scope.querySelectorAll('input')].find(el =>
+      ['', 'text', 'email', 'tel'].includes((el.type || '').toLowerCase()) && el !== pw);
+  }
+  if (!userEl) return false;
+  setVal(userEl, user);
+  setVal(pw, pass);
+  const btn = scope.querySelector(
+    'button[type="submit"], input[type="submit"], button:not([type]), button');
+  if (btn) { btn.click(); return true; }
+  if (form) {
+    if (form.requestSubmit) form.requestSubmit(); else form.submit();
+    return true;
+  }
+  pw.dispatchEvent(new KeyboardEvent('keydown', {key: 'Enter', bubbles: true}));
+  return true;
+}"#;
+
+/// --render-type: type probe values into search/text-like fields and
+/// fill other safe form fields (never password/hidden/file/checkbox),
+/// dispatching input/change/keyup so frameworks + autocomplete react.
+const TYPE_JS: &str = r#"(() => {
+  const setVal = (el, v) => {
+    const proto = el.tagName === 'TEXTAREA'
+      ? window.HTMLTextAreaElement.prototype : window.HTMLInputElement.prototype;
+    const setter = Object.getOwnPropertyDescriptor(proto, 'value');
+    if (setter && setter.set) setter.set.call(el, v); else el.value = v;
+    el.focus && el.focus();
+    el.dispatchEvent(new Event('input', {bubbles: true}));
+    el.dispatchEvent(new Event('change', {bubbles: true}));
+    el.dispatchEvent(new KeyboardEvent('keyup', {key: 'a', bubbles: true}));
+  };
+  const valueFor = (el) => {
+    const hint = ((el.type || '') + ' ' + (el.name || '') + ' ' + (el.id || '') +
+      ' ' + (el.placeholder || '')).toLowerCase();
+    if (hint.includes('search') || el.type === 'search') return 'xssferret';
+    if (el.type === 'email' || hint.includes('email')) return 'test@example.com';
+    if (el.type === 'url') return 'https://example.com/';
+    if (el.type === 'number') return '1';
+    if (el.type === 'tel') return '5550100';
+    if (el.type === 'date') return '2027-01-01';
+    return 'xssferret';
+  };
+  let filled = 0;
+  document.querySelectorAll('input, textarea').forEach(el => {
+    if (filled >= 40) return;
+    const type = (el.type || 'text').toLowerCase();
+    if (['password', 'hidden', 'file', 'checkbox', 'radio', 'submit',
+         'button', 'reset', 'image', 'color', 'range'].includes(type)) return;
+    if (el.disabled || el.readOnly) return;
+    try { setVal(el, valueFor(el)); filled++; } catch (e) {}
+  });
+  document.querySelectorAll('select').forEach(el => {
+    if (el.options && el.options.length > 1 && !el.disabled) {
+      el.selectedIndex = 1;
+      el.dispatchEvent(new Event('change', {bubbles: true}));
+    }
+  });
+  return filled;
+})()"#;
+
+/// After typing: submit search forms only (role=search, action/name
+/// hints, or a type=search field) so result routes surface. Other
+/// forms are filled but never submitted (no data creation).
+const SEARCH_SUBMIT_JS: &str = r#"(() => {
+  const forms = [...document.querySelectorAll('form')];
+  const search = forms.find(f =>
+    f.getAttribute('role') === 'search' ||
+    /search/i.test(f.getAttribute('action') || '') ||
+    f.querySelector('input[type="search"]'));
+  if (search) {
+    if (search.requestSubmit) search.requestSubmit(); else search.submit();
+    return true;
+  }
+  const input = document.querySelector('input[type="search"]');
+  if (input) {
+    input.dispatchEvent(new KeyboardEvent('keydown',
+      {key: 'Enter', code: 'Enter', bubbles: true}));
+    return true;
+  }
+  return false;
 })()"#;

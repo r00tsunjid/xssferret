@@ -47,6 +47,10 @@ pub struct RenderOpts {
     pub timeout: std::time::Duration,
     /// Scroll + click safe buttons/links while rendering
     pub interact: bool,
+    /// Type into search/text fields + fill safe form fields
+    pub type_text: bool,
+    /// Login form fill (once) before rendering authenticated routes
+    pub login: Option<crate::verify::LoginConfig>,
 }
 
 /// Full crawl options (domain sweep). `crawl_render` wraps defaults.
@@ -211,6 +215,22 @@ impl Fetcher<'_> {
         let body = resp.text().await.unwrap_or_default();
         Some((code, body, headers))
     }
+
+    /// HEAD request, status only (wayback dead-URL pre-check).
+    /// Some servers reject HEAD (405/501); caller falls back to GET.
+    pub async fn head_status(&self, url: &Url) -> Option<u16> {
+        if let Some(rl) = &self.rate_limiter { rl.wait().await; }
+        let mut req = self.client.head(url.clone());
+        if let Some(c) = self.cookie {
+            req = req.header("Cookie", c);
+        }
+        for h in self.headers {
+            if let Some((k, v)) = h.split_once(':') {
+                req = req.header(k.trim(), v.trim());
+            }
+        }
+        req.send().await.ok().map(|r| r.status().as_u16())
+    }
 }
 
 async fn seeds(f: &Fetcher<'_>, start: &Url) -> Vec<Url> {
@@ -279,6 +299,7 @@ pub async fn crawl_opts(f: &Fetcher<'_>, start: &Url, opts: CrawlOpts) -> CrawlR
             ro.chrome_path.as_deref(), ro.timeout).await {
             Ok(mut v) => {
                 v.set_rate_limiter(f.rate_limiter.clone());
+                v.set_login(ro.login.clone());
                 eprintln!("{} rendering pages in headless Chrome ({})...", ui::e_tag("*"), v.chrome_path.display());
                 Some(v)
             }
@@ -346,7 +367,7 @@ pub async fn crawl_opts(f: &Fetcher<'_>, start: &Url, opts: CrawlOpts) -> CrawlR
         for (url, code, mut body) in fetched {
             report.pages_visited.push(Page { url: url.to_string(), status: code });
             if let (Some(v), Some(ro)) = (&verifier, &opts.render) {
-                match v.render_page_interact(url.as_str(), f.cookie, f.headers, ro.timeout, ro.interact).await {
+                match v.render_page_opts(url.as_str(), f.cookie, f.headers, ro.timeout, ro.interact, ro.type_text).await {
                     Ok(rendered) => {
                         report.rendered_pages += 1;
                         body.push_str("\n<!-- xssferret rendered DOM -->\n");
@@ -377,6 +398,8 @@ pub async fn crawl_opts(f: &Fetcher<'_>, start: &Url, opts: CrawlOpts) -> CrawlR
             for (_origin, code, src) in crate::dom::extract_scripts(&body) {
                 if let Some(code) = code {
                     js_endpoints.extend(mine_js(&code));
+                    // dynamic import() chunks are real routes/code too
+                    js_endpoints.extend(crate::dom::dynamic_imports(&code));
                 } else if let Some(src) = src {
                     if let Ok(abs) = url.join(&src) {
                         if scope(&abs) {

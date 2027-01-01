@@ -21,6 +21,10 @@ pub const SINKS: &[&str] = &[
     "dangerouslySetInnerHTML",
     "v-html",
     "bypassSecurityTrust",
+    "[innerHTML]",
+    "ng-bind-html",
+    "{@html",
+    "__html",
 ];
 
 pub const SOURCES: &[&str] = &[
@@ -93,12 +97,19 @@ pub struct DomFinding {
 const SINK_PATTERNS: &[&str] = &[
     ".innerHTML", ".outerHTML", "document.write", "document.writeln",
     "insertAdjacentHTML", "eval(", "Function(", ".html(", "location.href =",
-    "location.assign", "location.replace", "dangerouslySetInnerHTML",
+    "location.assign", "location.replace",
+    // framework HTML bindings: React / Vue / Angular / Svelte
+    "dangerouslySetInnerHTML", "__html", "v-html", "[innerHTML]",
+    "ng-bind-html", "{@html", "bypassSecurityTrustHtml",
+    "bypassSecurityTrust",
 ];
 const SOURCE_PATTERNS: &[&str] = &[
     "location.hash", "location.search", "location.href", "document.URL",
     "document.documentURI", "document.referrer", "window.name",
     "document.cookie", "URLSearchParams",
+    // framework router sources (Vue Router / React Router / Next)
+    "route.query", "route.params", "route.hash", "useSearchParams",
+    "searchParams.get", "window.location", "document.location",
 ];
 const SANITIZERS: &[&str] = &[
     "DOMPurify.sanitize", "sanitizeHtml", "escapeHtml", "escapeHTML",
@@ -457,8 +468,11 @@ pub fn taint_track(origin: &str, code: &str) -> Vec<DomFinding> {
         if !has_sink { continue; }
         // which function (if any) encloses this line?
         let line_off: usize = code.lines().take(idx).map(|l| l.len() + 1).sum();
+        let line_end = line_off + line.len();
+        // overlap, not containment: `export function show(v){ sink }`
+        // has the sink on the same line the function starts on
         let enclosing: Vec<&FuncDef> = funcs.iter()
-            .filter(|f| line_off >= f.start && line_off <= f.end).collect();
+            .filter(|f| line_off <= f.end && line_end >= f.start).collect();
         let sanitized = SANITIZERS.iter().any(|s| line.contains(s));
         let has_source = SOURCE_PATTERNS.iter().any(|s| line.contains(s));
         let used: Vec<&String> = tainted.iter()
@@ -627,6 +641,111 @@ pub fn event_handler_scan(body: &str) -> Vec<DomFinding> {
     findings
 }
 
+/// Dynamic `import("...")` / `import ... from "..."` chunk paths in a
+/// script, so lazily-loaded code can be fetched and taint-tracked too
+/// (SPA route chunks are where sinks usually live).
+pub fn dynamic_imports(code: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut push = |s: &str| {
+        let s = s.trim();
+        if !s.is_empty() && s.len() < 300 && !out.contains(&s.to_string()) {
+            out.push(s.to_string());
+        }
+    };
+    // import("...") / import('...') / import(`...`)
+    let mut pos = 0;
+    while let Some(rel) = code[pos..].find("import") {
+        let start = pos + rel + 6;
+        let rest = code[start..].trim_start();
+        if let Some(inner) = rest.strip_prefix('(') {
+            let inner = inner.trim_start();
+            if let Some(q) = inner.chars().next().filter(|c| matches!(c, '"' | '\'' | '`')) {
+                if let Some(end) = inner[1..].find(q) {
+                    push(&inner[1..1 + end]);
+                }
+            }
+        } else if rest.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '{' || c == '*') {
+            // static: import x from "..." (same statement only)
+            let stmt = rest.split(';').next().unwrap_or("");
+            if let Some(f) = stmt.find("from") {
+                let after = stmt[f + 4..].trim_start();
+                if let Some(q) = after.chars().next().filter(|c| matches!(c, '"' | '\'')) {
+                    if let Some(end) = after[1..].find(q) {
+                        push(&after[1..1 + end]);
+                    }
+                }
+            }
+        }
+        pos = start;
+    }
+    out
+}
+
+/// Framework HTML-binding sinks in page markup / templates:
+/// React `dangerouslySetInnerHTML={{__html: expr}}`, Vue `v-html="expr"`,
+/// Angular `[innerHTML]="expr"` / `ng-bind-html`, Svelte `{@html expr}`.
+/// A dynamic (non-literal) expression is a high-confidence lead: the
+/// binding renders raw HTML, so any unsanitized value is XSS. A plain
+/// string literal is low. Sanitizer-wrapped expressions are low.
+pub fn framework_scan(body: &str) -> Vec<DomFinding> {
+    const BINDINGS: &[(&str, &str)] = &[
+        ("dangerouslySetInnerHTML", "React dangerouslySetInnerHTML"),
+        ("v-html", "Vue v-html"),
+        ("[innerHTML]", "Angular [innerHTML] binding"),
+        ("ng-bind-html", "AngularJS ng-bind-html"),
+        ("{@html", "Svelte {@html}"),
+        ("bypassSecurityTrustHtml", "Angular bypassSecurityTrustHtml"),
+    ];
+    let mut findings = Vec::new();
+    for (idx, line) in body.lines().enumerate() {
+        for (pat, name) in BINDINGS {
+            let Some(at) = line.find(pat) else { continue };
+            let after = &line[at + pat.len()..];
+            // expression after = / : / whitespace, up to a delimiter
+            let expr = after.trim_start_matches(['=', ':', ' ', '{'])
+                .trim_start_matches("__html").trim_start_matches([':', ' ']);
+            let expr = expr.split(['"', '\'', '}', '<'])
+                .next().unwrap_or("").trim();
+            // quoted template bindings: v-html="expr" / [innerHTML]='expr'
+            let expr = if expr.is_empty() {
+                let q = after.find(['"', '\'']);
+                match q {
+                    Some(qi) => {
+                        let rest = &after[qi + 1..];
+                        rest.split(after.as_bytes()[qi] as char).next().unwrap_or("").trim()
+                    }
+                    None => expr,
+                }
+            } else { expr };
+            let sanitized = SANITIZERS.iter().any(|s| line.contains(s));
+            let has_source = SOURCE_PATTERNS.iter().any(|s| line.contains(s));
+            // a bare identifier/member is a DYNAMIC binding; only a
+            // quoted string or number in the template is static
+            let is_literal = expr.is_empty()
+                || expr.starts_with('\'') || expr.starts_with('"')
+                || expr.chars().all(|c| c.is_ascii_digit() || c == '.');
+            let (confidence, reason) = if sanitized {
+                ("low", format!("{name} with a known sanitizer on the line -- verify it wraps the value"))
+            } else if has_source {
+                ("high", format!("{name} bound to a user-controllable source on the same line"))
+            } else if !is_literal {
+                ("high", format!("{name} bound to dynamic expression `{expr}` -- raw HTML rendering; confirm the value is sanitized"))
+            } else {
+                ("low", format!("{name} with a static-looking value -- check manually"))
+            };
+            findings.push(DomFinding {
+                script: "framework-template".into(),
+                line: idx + 1,
+                code: line.trim().chars().take(200).collect(),
+                confidence: confidence.into(),
+                reason,
+            });
+            break; // one finding per line
+        }
+    }
+    findings
+}
+
 /// Static scan of a page body: inline scripts (cross-file together) +
 /// inline event handlers. External scripts are fetched by the caller
 /// and combined via taint_track_multi.
@@ -636,6 +755,7 @@ pub fn static_scan_body(body: &str) -> Vec<DomFinding> {
         .filter_map(|(origin, code, _)| code.map(|c| (origin, c))).collect();
     let mut findings = taint_track_multi(&inline);
     findings.extend(event_handler_scan(body));
+    findings.extend(framework_scan(body));
     findings
 }
 
@@ -700,6 +820,26 @@ mod taint_tests {
         assert!(!f.is_empty(), "{f:?}");
         assert!(f.iter().all(|x| x.script == "lib.js" || x.script == "app.js"), "{f:?}");
         assert!(f.iter().any(|x| x.script == "app.js"), "{f:?}");
+    }
+    #[test]
+    fn framework_sinks_and_dynamic_imports() {
+        // React: tainted var into __html
+        let code = "var h = location.hash;\nconst el = <div dangerouslySetInnerHTML={{__html: h}} />;";
+        assert!(!high(code).is_empty(), "{:?}", taint_track("i", code));
+        // Vue router source into v-html (template line via framework_scan)
+        let body = "<div v-html=\"route.query.q\"></div>\n<div v-html=\"'static'\"></div>\n<p [innerHTML]=\"userBio\"></p>\n{@html commentHtml}";
+        let f = framework_scan(body);
+        assert_eq!(f.len(), 4, "{f:?}");
+        assert_eq!(f.iter().filter(|x| x.confidence == "high").count(), 3, "{f:?}");
+        // sanitized binding stays low
+        let body2 = "<div v-html=\"DOMPurify.sanitize(userBio)\"></div>";
+        assert!(framework_scan(body2).iter().all(|x| x.confidence == "low"));
+        // dynamic + static imports
+        let js = "const m = await import('./chunk-admin.js');\nimport helper from \"./helper.js\";\nimport(\"/static/lazy.js\").then(x => x.show(location.hash));";
+        let imps = dynamic_imports(js);
+        assert!(imps.contains(&"./chunk-admin.js".to_string()), "{imps:?}");
+        assert!(imps.contains(&"./helper.js".to_string()), "{imps:?}");
+        assert!(imps.contains(&"/static/lazy.js".to_string()), "{imps:?}");
     }
     #[test]
     fn sanitizer_and_clean_reassignment() {

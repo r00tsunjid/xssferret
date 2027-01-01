@@ -35,6 +35,9 @@ struct Cli {
     /// Color output: auto (TTY only, honors NO_COLOR) | always | never
     #[arg(long, global = true, value_enum, default_value_t = ColorArg::Auto)]
     color: ColorArg,
+    /// Color theme: neon | ocean | sunset | mono
+    #[arg(long, global = true, value_enum, default_value_t = ThemeArg::Neon)]
+    theme: ThemeArg,
     #[command(subcommand)]
     cmd: Cmd,
 }
@@ -44,6 +47,25 @@ enum ColorArg {
     Auto,
     Always,
     Never,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum ThemeArg {
+    Neon,
+    Ocean,
+    Sunset,
+    Mono,
+}
+
+impl From<ThemeArg> for ui::Theme {
+    fn from(t: ThemeArg) -> Self {
+        match t {
+            ThemeArg::Neon => ui::Theme::Neon,
+            ThemeArg::Ocean => ui::Theme::Ocean,
+            ThemeArg::Sunset => ui::Theme::Sunset,
+            ThemeArg::Mono => ui::Theme::Mono,
+        }
+    }
 }
 
 impl From<ColorArg> for ui::ColorChoice {
@@ -72,6 +94,14 @@ enum Cmd {
         #[arg(long)] render: bool,
         /// With rendering: scroll + click safe buttons/links (implies --render)
         #[arg(long)] render_interact: bool,
+        /// With rendering: type into search/text fields + fill safe forms (implies --render)
+        #[arg(long)] render_type: bool,
+        /// Login page URL: fill + submit the login form in Chrome first
+        /// (needs --username + --password-env; password read from env only)
+        #[arg(long)] login_url: Option<String>,
+        #[arg(long)] username: Option<String>,
+        /// Name of the env var holding the login password (never a CLI value)
+        #[arg(long)] password_env: Option<String>,
         /// Max BFS depth from the start URL
         #[arg(long)] depth: Option<usize>,
         /// Also crawl subdomains of the target host
@@ -237,10 +267,25 @@ struct ScanArgs {
     #[arg(long = "stored-url")] stored_urls: Vec<String>,
     /// Seconds to wait after injecting before re-fetching (--stored)
     #[arg(long, default_value_t = 0)] stored_wait: u64,
+    /// Extra host to re-check for --stored, e.g. admin.example.com
+    /// (root + listing/admin paths on that host; repeatable)
+    #[arg(long = "stored-host")] stored_hosts: Vec<String>,
     /// (full) Render crawled pages in headless Chrome for post-JS links/forms
     #[arg(long)] render: bool,
     /// (full/domain) Scroll + click safe buttons/links while rendering
     #[arg(long)] render_interact: bool,
+    /// (full/domain/crawl) Type into search/text fields + fill safe
+    /// forms while rendering (implies --render)
+    #[arg(long)] render_type: bool,
+    /// Login page URL: fill + submit the login form in Chrome first
+    /// (needs --username + --password-env; password read from env only)
+    #[arg(long)] login_url: Option<String>,
+    #[arg(long)] username: Option<String>,
+    /// Name of the env var holding the login password (never a CLI value)
+    #[arg(long)] password_env: Option<String>,
+    /// Resolved login config (not a CLI flag; password from env)
+    #[arg(skip)]
+    login_config: Option<verify::LoginConfig>,
     /// Print per-target progress to stderr (domain/full)
     #[arg(skip)]
     progress: bool,
@@ -270,6 +315,15 @@ struct DomainArgs {
     #[arg(long)] render: bool,
     /// Scroll + click safe buttons/links while rendering (implies --render)
     #[arg(long)] render_interact: bool,
+    /// Type into search/text fields + fill safe forms while rendering
+    /// (implies --render)
+    #[arg(long)] render_type: bool,
+    /// Login page URL: fill + submit the login form in Chrome first
+    /// (needs --username + --password-env; password read from env only)
+    #[arg(long)] login_url: Option<String>,
+    #[arg(long)] username: Option<String>,
+    /// Name of the env var holding the login password (never a CLI value)
+    #[arg(long)] password_env: Option<String>,
     /// Verify findings in headless Chrome (payload must execute)
     #[arg(long)] verify: bool,
     #[arg(long, value_enum, default_value_t = Format::Text)] format: Format,
@@ -282,6 +336,12 @@ struct DomainArgs {
     #[arg(long)] chrome_path: Option<String>,
     /// Stored-XSS check with listing/admin pages auto-discovered from the crawl
     #[arg(long)] stored: bool,
+    /// Extra host to re-check for --stored (repeatable), e.g. admin.example.com
+    #[arg(long = "stored-host")] stored_hosts: Vec<String>,
+    /// Skip the live pre-check that drops dead Wayback URLs
+    #[arg(long)] no_wayback_check: bool,
+    /// Max archived URLs to live-check (param'd first; rest kept unchecked)
+    #[arg(long, default_value_t = 300)] wayback_check_limit: usize,
     /// Per-char survival classification on every finding (slower)
     #[arg(long)] per_char: bool,
     /// Encoder-bypass rotation when raw payloads are filtered
@@ -532,6 +592,27 @@ fn resolve_custom_payloads(raw: &[String], files: &[String], templates: &[String
     Ok(dedupe_exact(out))
 }
 
+/// Resolve --login-url/--username/--password-env. The password comes
+/// from the named environment variable ONLY -- never a CLI argument
+/// (shell history / process list) and never printed.
+fn resolve_login(login_url: &Option<String>, username: &Option<String>,
+                 password_env: &Option<String>) -> Result<Option<verify::LoginConfig>> {
+    match (login_url, username, password_env) {
+        (None, None, None) => Ok(None),
+        (Some(url), Some(user), Some(env_name)) => {
+            let password = std::env::var(env_name).map_err(|_| anyhow::anyhow!(
+                "--password-env {env_name}: environment variable is not set                  (export {env_name}='...' first; the password is never taken from the CLI)"))?;
+            if password.is_empty() {
+                anyhow::bail!("--password-env {env_name}: environment variable is empty");
+            }
+            Ok(Some(verify::LoginConfig {
+                url: url.clone(), username: user.clone(), password }))
+        }
+        _ => anyhow::bail!(
+            "login needs all three: --login-url <url> --username <user>              --password-env <ENV_VAR_NAME>"),
+    }
+}
+
 async fn scan_url(client: &reqwest::Client, raw: &str, args: &ScanArgs) -> UrlReport {
     let mut rep = UrlReport {
         url: raw.to_string(),
@@ -574,8 +655,36 @@ async fn scan_url(client: &reqwest::Client, raw: &str, args: &ScanArgs) -> UrlRe
                     _ => {}
                 }
             }
+            // Follow dynamic import() / static import chunks (SPA route
+            // code) same-origin, two rounds, so lazily-loaded sinks are
+            // taint-tracked cross-file with the rest.
+            let mut seen_chunks: std::collections::BTreeSet<String> =
+                scripts.iter().map(|(o, _)| o.clone()).collect();
+            for _round in 0..2 {
+                let mut want: Vec<Url> = Vec::new();
+                for (origin, code) in &scripts {
+                    let from = Url::parse(origin).unwrap_or_else(|_| base.clone());
+                    for imp in dom::dynamic_imports(code) {
+                        if let Ok(abs) = from.join(&imp) {
+                            if abs.host_str() == base.host_str()
+                                && seen_chunks.insert(abs.to_string()) {
+                                want.push(abs);
+                            }
+                        }
+                    }
+                }
+                if want.is_empty() || fetched >= 30 { break; }
+                for abs in want {
+                    if fetched >= 30 { break; }
+                    if let Ok(js) = fetch(client, &abs, args).await {
+                        scripts.push((abs.to_string(), js.body));
+                        fetched += 1;
+                    }
+                }
+            }
             rep.dom_findings = dom::taint_track_multi(&scripts);
             rep.dom_findings.extend(dom::event_handler_scan(&r.body));
+            rep.dom_findings.extend(dom::framework_scan(&r.body));
         }
         Err(e) => {
             rep.error = Some(format!("{e:#}"));
@@ -752,6 +861,19 @@ async fn stored_check(
     for u in &args.stored_urls {
         if let Ok(u) = Url::parse(u) { check_urls.push(u); }
     }
+    // --stored-host: payload may render on a separate admin host.
+    // Check its root + the usual listing/admin paths there.
+    for host in &args.stored_hosts {
+        if let Ok(root) = domain::normalize_target(host) {
+            for path in ["/", "/admin", "/admin/users", "/dashboard",
+                         "/comments", "/guestbook", "/list", "/users",
+                         "/posts", "/reviews", "/messages", "/panel"] {
+                if let Ok(u) = root.join(path) {
+                    if !check_urls.contains(&u) { check_urls.push(u); }
+                }
+            }
+        }
+    }
     let mut out = Vec::new();
     for check in check_urls {
         let Ok(r) = fetch(client, &check, args).await else { continue };
@@ -826,7 +948,11 @@ async fn verify_findings(targets: &mut [UrlReport], args: &ScanArgs) {
     }
     let timeout = Duration::from_secs(args.verify_timeout);
     let verifier = match verify::Verifier::launch(args.chrome_path.as_deref(), timeout).await {
-        Ok(mut v) => { v.set_rate_limiter(args.rate_limiter.clone()); v }
+        Ok(mut v) => {
+            v.set_rate_limiter(args.rate_limiter.clone());
+            v.set_login(args.login_config.clone());
+            v
+        }
         Err(e) => {
             eprintln!("{} --verify skipped: {e}", ui::e_tag("warn"));
             for t in targets.iter_mut() {
@@ -894,7 +1020,10 @@ fn print_text(report: &Report, color: bool) -> String {
     // ANSI only when the report lands on a TTY stdout (never in files)
     let paint = |code: &str, text: &str| ui::paint_if(color, code, text);
     let mut s = String::new();
-    s.push_str(&format!("{} {}\n", paint("1;36", "xssferret"), paint("1;32", &format!("v{}", report.version))));
+    s.push_str(&format!("{} {} {}\n",
+        paint("1;36", "◆ xssferret"),
+        paint("1;32", &format!("v{}", report.version)),
+        paint("2", &format!("· theme={} · Author: {} · {}", ui::theme().name(), ui::AUTHOR, ui::GITHUB))));
     if let Some(d) = &report.domain {
         s.push_str(&format!(
             "{} Domain sweep: {} | discovered={} crawled={} rendered={} forms={} js_endpoints={} wayback={} common_paths={} params_discovered={} scan_targets={} (POST forms={})\n",
@@ -911,17 +1040,17 @@ fn print_text(report: &Report, color: bool) -> String {
     for t in &report.targets {
         s.push_str(&format!("\n{} {} (HTTP {})\n", paint("1;36", "[*]"), paint("1", &t.url), t.status_code.map(|c| c.to_string()).unwrap_or_else(|| "-".into())));
         if let Some(w) = &t.waf_hint {
-            s.push_str(&format!("    {} WAF hint: {w} (expect filtering; try --encoders)\n", paint("1;33", "[warn]")));
+            s.push_str(&format!("    {} WAF hint: {w} (expect filtering; try --encoders)\n", paint("1;33", if color { "[⚠ warn]" } else { "[warn]" })));
         }
         if let Some(e) = &t.error {
             s.push_str(&format!("    {} {}\n", paint("1;31", "[!]"), paint("31", e)));
         }
         if t.findings.is_empty() && t.error.is_none() {
-            s.push_str(&format!("    {} no reflection found\n", paint("1;32", "[OK]")));
+            s.push_str(&format!("    {} no reflection found\n", paint("1;32", if color { "[✔ OK]" } else { "[OK]" })));
         }
         for f in &t.findings {
             let vuln = f.status == "reflected_unencoded" || f.status == "stored_unencoded";
-            let mark = if vuln { paint("1;31", "[VULN]") } else { paint("1;36", "[info]") };
+            let mark = if vuln { paint("1;31", if color { "[✖ VULN]" } else { "[VULN]" }) } else { paint("1;36", if color { "[ℹ info]" } else { "[info]" }) };
             s.push_str(&format!(
                 "    {mark} param={} context={} surviving=[{}] status={}\n",
                 paint("1", &f.parameter), f.context, f.surviving_chars,
@@ -945,8 +1074,8 @@ fn print_text(report: &Report, color: bool) -> String {
                     if f.likely_exploitable { paint("1;31", "  <- LIKELY EXPLOITABLE") } else { String::new() }));
             }
             match f.verified {
-                Some(true) => s.push_str(&format!("           {} verified: true (executed in headless Chrome)\n", paint("1;32", "[OK]"))),
-                Some(false) => s.push_str(&format!("           {} verified: false (did not execute in headless Chrome)\n", paint("1;33", "[warn]"))),
+                Some(true) => s.push_str(&format!("           {} verified: true (executed in headless Chrome)\n", paint("1;32", if color { "[✔ OK]" } else { "[OK]" }))),
+                Some(false) => s.push_str(&format!("           {} verified: false (did not execute in headless Chrome)\n", paint("1;33", if color { "[⚠ warn]" } else { "[warn]" }))),
                 None => {
                     if let Some(note) = &f.verify_note {
                         s.push_str(&format!("           {} verified: skipped ({note})\n", paint("2", "[info]")));
@@ -968,10 +1097,10 @@ fn print_text(report: &Report, color: bool) -> String {
             }
         }
         for d in t.dom_findings.iter().filter(|d| d.confidence == "high") {
-            s.push_str(&format!("    {} {}:{} {} -- {}\n", paint("1;31", "[DOM-HIGH]"), d.script, d.line, d.code, d.reason));
+            s.push_str(&format!("    {} {}:{} {} -- {}\n", paint("1;31", if color { "[✖ DOM-HIGH]" } else { "[DOM-HIGH]" }), d.script, d.line, d.code, d.reason));
         }
         for h in &t.dom_dynamic_hits {
-            s.push_str(&format!("    {} canary reached {} via {}: {}\n", paint("1;31", "[DOM-CONFIRMED]"), h.sink, h.entry_point, h.snippet));
+            s.push_str(&format!("    {} canary reached {} via {}: {}\n", paint("1;31", if color { "[✖ DOM-CONFIRMED]" } else { "[DOM-CONFIRMED]" }), h.sink, h.entry_point, h.snippet));
         }
         for h in &t.header_reflections {
             s.push_str(&format!("    header {}: reflected_directly={}\n", h.header, h.reflected_directly));
@@ -980,18 +1109,17 @@ fn print_text(report: &Report, color: bool) -> String {
             s.push_str("    blind payloads generated (see JSON report / payloads command)\n");
         }
     }
-    s.push_str(&format!("\n{}:", paint("1;36", "Summary")));
-    for (k, v) in &report.summary {
-        let kv = format!("{k}={v}");
-        let kv = match k.as_str() {
-            "reflected_unencoded" | "stored_unencoded" | "dom_high" | "dom_confirmed" if *v > 0 =>
-                paint("1;31", &kv),
-            "verified" if *v > 0 => paint("1;32", &kv),
-            _ => kv,
+    s.push_str(&format!("\n{} {}\n", paint("1;36", "◆"), paint("1;36", "Summary")));
+    let rows: Vec<(String, String, &str)> = report.summary.iter().map(|(k, v)| {
+        let code = match k.as_str() {
+            "reflected_unencoded" | "stored_unencoded" | "dom_high" | "dom_confirmed" if *v > 0 => "1;31",
+            "verified" if *v > 0 => "1;32",
+            "not_verified" | "verify_skipped" if *v > 0 => "1;33",
+            _ => "1",
         };
-        s.push_str(&format!(" {kv}"));
-    }
-    s.push('\n');
+        (k.clone(), v.to_string(), code)
+    }).collect();
+    s.push_str(&ui::summary_table(&rows, color));
     s
 }
 
@@ -1229,6 +1357,7 @@ async fn run_domain(args: DomainArgs) -> Result<()> {
     let custom_payloads = resolve_custom_payloads(
         &args.payload, &args.payload_file, &args.payload_template,
         args.blind.as_deref())?;
+    let login_config = resolve_login(&args.login_url, &args.username, &args.password_env)?;
     if !custom_payloads.is_empty() {
         eprintln!("{} custom payloads: {} loaded (tried before built-ins)", ui::e_tag("*"), custom_payloads.len());
     }
@@ -1241,9 +1370,26 @@ async fn run_domain(args: DomainArgs) -> Result<()> {
     if !args.no_wayback {
         eprintln!("{} wayback CDX archive URLs...", ui::e_step("1/5"));
         let (wb, note) = domain::wayback_urls(&client, &start, args.include_subdomains, 5000, &rate_limiter).await;
-        drep.wayback_urls = wb.len();
         if let Some(n) = note { drep.notes.push(n.clone()); eprintln!("    {}", ui::e_dim(&format!("note: {n}"))); }
         eprintln!("    {} {} archived URL(s)", ui::e_tag("OK"), wb.len());
+        // Drop dead archive URLs (404/410/unreachable) before they
+        // waste crawl budget; param'd URLs are checked first.
+        let wb = if args.no_wayback_check || wb.is_empty() {
+            wb
+        } else {
+            let (kept, dead) = domain::filter_live_urls(
+                &fetcher, wb, args.wayback_check_limit).await;
+            drep.wayback_dead_filtered = dead;
+            if dead > 0 {
+                eprintln!("    {} {dead} dead archived URL(s) filtered by live pre-check",
+                    ui::e_tag("warn"));
+                drep.notes.push(format!(
+                    "wayback live pre-check dropped {dead} dead URL(s) (checked up to {})",
+                    args.wayback_check_limit));
+            }
+            kept
+        };
+        drep.wayback_urls = wb.len();
         seeds.extend(wb.iter().filter_map(|u| Url::parse(u).ok()));
     }
     // 2) Common-path probing (seeds)
@@ -1257,10 +1403,13 @@ async fn run_domain(args: DomainArgs) -> Result<()> {
     // 3) Deep crawl (robots/sitemap + links + forms + JS mining [+render])
     eprintln!("{} crawling (max {} pages, depth {}, subdomains={})...",
         ui::e_step("3/5"), args.max_pages, args.depth, args.include_subdomains);
-    let render_opts = (args.render || args.render_interact).then(|| crawler::RenderOpts {
+    let render_opts = (args.render || args.render_interact || args.render_type
+        || login_config.is_some()).then(|| crawler::RenderOpts {
         chrome_path: args.chrome_path.clone(),
         timeout: Duration::from_secs(args.timeout),
-        interact: args.render_interact });
+        interact: args.render_interact,
+        type_text: args.render_type,
+        login: login_config.clone() });
     let crawl = crawler::crawl_opts(&fetcher, &start, crawler::CrawlOpts {
         max_pages: args.max_pages,
         max_depth: Some(args.depth),
@@ -1303,6 +1452,30 @@ async fn run_domain(args: DomainArgs) -> Result<()> {
         eprintln!("    {} {} reflecting parameter(s) discovered", ui::e_tag("OK"), found.len());
         drep.params_discovered = found;
         param_targets = targets;
+        // Non-reflecting params: stored/blind marker pass. Runs when
+        // --stored or a blind callback is in play (it plants markers).
+        if args.stored || args.blind.is_some() {
+            let check_pages = domain::stored_candidate_pages(&all_urls, 10);
+            let (st_targets, st_found) = domain::discover_params_stored(
+                &fetcher, &all_urls, &check_pages, 60, args.blind.as_deref()).await;
+            let confirmed = st_found.iter().filter(|f| f.ends_with("(stored)")).count();
+            eprintln!("    {} {} stored/blind parameter candidate(s) ({} stored-confirmed)",
+                ui::e_tag("stored"), st_found.len(), confirmed);
+            if confirmed > 0 {
+                drep.notes.push(format!(
+                    "param discovery: {confirmed} non-reflecting param(s) confirmed stored via marker"));
+            }
+            for f in st_found {
+                if !drep.params_discovered.contains(&f) {
+                    drep.params_discovered.push(f);
+                }
+            }
+            for tg in st_targets {
+                if !param_targets.contains(&tg) {
+                    param_targets.push(tg);
+                }
+            }
+        }
     } else {
         eprintln!("{} parameter discovery skipped", ui::e_step("4/5"));
     }
@@ -1367,7 +1540,11 @@ async fn run_domain(args: DomainArgs) -> Result<()> {
         dynamic_dom: args.dynamic_dom, threads: args.threads.max(1),
         rate_limit: args.rate_limit, stored: args.stored,
         stored_urls: Vec::new(), stored_wait: 0,
+        stored_hosts: args.stored_hosts.clone(),
         render: args.render, render_interact: args.render_interact,
+        render_type: args.render_type,
+        login_url: args.login_url.clone(), username: args.username.clone(),
+        password_env: args.password_env.clone(), login_config: login_config.clone(),
         progress: true, rate_limiter: rate_limiter.clone(),
         format: args.format.clone(), output: args.output.clone(),
     };
@@ -1414,6 +1591,15 @@ async fn main() -> Result<()> {
     } else if argv.iter().any(|a| a == "--color=never") {
         ui::init(ui::ColorChoice::Never);
     }
+    // --theme before clap too, so the help banner uses it
+    let theme_arg = argv.iter().position(|a| a == "--theme")
+        .and_then(|pos| argv.get(pos + 1).cloned())
+        .or_else(|| argv.iter().find_map(|a| a.strip_prefix("--theme=").map(|s| s.to_string())));
+    if let Some(name) = theme_arg {
+        if let Some(th) = ui::Theme::parse(&name) {
+            ui::init_theme(th);
+        }
+    }
     let help_or_version = argv.iter().skip(1)
         .any(|a| matches!(a.as_str(), "-h" | "--help" | "-V" | "--version"));
     if help_or_version {
@@ -1421,17 +1607,21 @@ async fn main() -> Result<()> {
     }
     let cli = Cli::parse();
     ui::init(cli.color.into());
+    ui::init_theme(cli.theme.into());
     if !help_or_version {
         ui::print_startup_banner(cli.no_banner);
     }
     match cli.cmd {
-        Cmd::Crawl { url, max_pages, cookie, headers, timeout, render, render_interact, depth, include_subdomains, chrome_path, rate_limit, format, output, urls_out, no_urls_out, urls_only } => {
+        Cmd::Crawl { url, max_pages, cookie, headers, timeout, render, render_interact, render_type, login_url, username, password_env, depth, include_subdomains, chrome_path, rate_limit, format, output, urls_out, no_urls_out, urls_only } => {
             let client = make_client(timeout)?;
             let start = Url::parse(&url).context("bad URL")?;
             let fetcher = crawler::Fetcher { client: &client, cookie: cookie.as_deref(), headers: &headers,
                 rate_limiter: ratelimit::RateLimiter::new(rate_limit) };
-            let render_opts = (render || render_interact).then(|| crawler::RenderOpts {
-                chrome_path, timeout: Duration::from_secs(timeout), interact: render_interact });
+            let login_config = resolve_login(&login_url, &username, &password_env)?;
+            let render_opts = (render || render_interact || render_type
+                || login_config.is_some()).then(|| crawler::RenderOpts {
+                chrome_path, timeout: Duration::from_secs(timeout),
+                interact: render_interact, type_text: render_type, login: login_config });
             let crawl = crawler::crawl_opts(&fetcher, &start, crawler::CrawlOpts {
                 max_pages, max_depth: depth, include_subdomains,
                 render: render_opts, extra_seeds: Vec::new(), progress: false }).await;
@@ -1481,7 +1671,10 @@ async fn main() -> Result<()> {
                 post: false, json: false, per_char: false, scan_headers: false,
                 encoders: false, dynamic_dom: dynamic, threads: 1,
                 rate_limit: 0.0, stored: false, stored_urls: Vec::new(),
-                stored_wait: 0, render: false, render_interact: false, progress: false, rate_limiter: None,
+                stored_wait: 0, stored_hosts: Vec::new(),
+                render: false, render_interact: false, render_type: false,
+                login_url: None, username: None, password_env: None, login_config: None,
+                progress: false, rate_limiter: None,
                 format: format.clone(), output: output.clone(),
             };
             let _ = &mut args;
@@ -1505,6 +1698,8 @@ async fn main() -> Result<()> {
         Cmd::Listen { host, port, webhook, tunnel } => blind::listen(&host, port, webhook, tunnel).await,
         Cmd::Domain(args) => run_domain(args).await,
         Cmd::Full { url, max_pages, max_scan_targets, mut scan } => {
+            scan.login_config = resolve_login(
+                &scan.login_url, &scan.username, &scan.password_env)?;
             scan.custom_payloads = resolve_custom_payloads(
                 &scan.payload, &scan.payload_file, &scan.payload_template,
                 scan.blind.as_deref())?;
@@ -1514,10 +1709,13 @@ async fn main() -> Result<()> {
             println!("{} {} crawl {}", ui::cyan("==="), ui::cyan("[1/2]"), ui::cyan("==="));
             let fetcher = crawler::Fetcher { client: &client, cookie: scan.cookie.as_deref(),
                 headers: &scan.headers, rate_limiter: scan.rate_limiter.clone() };
-            let render_opts = (scan.render || scan.render_interact).then(|| crawler::RenderOpts {
+            let render_opts = (scan.render || scan.render_interact || scan.render_type
+                || scan.login_config.is_some()).then(|| crawler::RenderOpts {
                 chrome_path: scan.chrome_path.clone(),
                 timeout: Duration::from_secs(scan.timeout),
-                interact: scan.render_interact });
+                interact: scan.render_interact,
+                type_text: scan.render_type,
+                login: scan.login_config.clone() });
             let crawl = crawler::crawl_opts(&fetcher, &start, crawler::CrawlOpts {
                 max_pages, render: render_opts, progress: true, ..Default::default() }).await;
             stored_autodiscover(&mut scan, &crawl);
@@ -1608,6 +1806,8 @@ async fn main() -> Result<()> {
             Ok(())
         }
         Cmd::Scan(mut args) => {
+            args.login_config = resolve_login(
+                &args.login_url, &args.username, &args.password_env)?;
             args.custom_payloads = resolve_custom_payloads(
                 &args.payload, &args.payload_file, &args.payload_template,
                 args.blind.as_deref())?;
