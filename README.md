@@ -2,7 +2,7 @@
 
 [![Rust](https://img.shields.io/badge/Rust-stable-orange?logo=rust)](https://rustup.rs)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Version](https://img.shields.io/badge/version-0.8.0-green.svg)](Cargo.toml)
+[![Version](https://img.shields.io/badge/version-0.9.0-green.svg)](Cargo.toml)
 
 A fast, single-binary Rust XSS scanner that combines the best techniques
 from Dalfox, XSStrike, kxss/Gxss, Burp DOM Invader, XSS Hunter and
@@ -21,7 +21,7 @@ headless-browser confirmation in one CLI.
 │ authorized testing only · reflected/DOM/stored/blind      │
 │ Author  : Sunjid Ahmed                                    │
 │ GitHub  : https://github.com/r00tsunjid                   │
-│ Version : 0.8.0                                           │
+│ Version : 0.9.0                                           │
 │ Theme   : neon                                            │
 ╰────────────────────────────────────────────────────────────╯
 ```
@@ -52,14 +52,14 @@ illegal. The author accepts no liability for misuse.
 | **WAF fingerprinting** (Cloudflare, Akamai, Sucuri, Imperva, AWS WAF, ModSecurity) | XSStrike |
 | GET, **POST form and POST JSON** parameter testing (`--post`, `--json`) | Dalfox |
 | **Header reflection** check — User-Agent / Referer / X-Forwarded-For (`--scan-headers`) | XSS Hunter |
-| **Same-origin crawler** — links, forms, `robots.txt`/`sitemap.xml` seeding, JS-mined API endpoints, concurrent fetching; `--render` loads each page in headless Chrome and collects links/forms from the **post-JS DOM** (SPA routes, JS-injected forms); `--render-interact` also **scrolls + clicks safe buttons/links**; `--render-type` **types into search/text fields + fills safe forms** (search forms submitted, others filled only); `--login-url/--username/--password-env` **fills + submits the login form** in Chrome first (password from env var only, never CLI/logged); `--depth` / `--include-subdomains` control scope | OWASP ZAP spider |
-| **`domain` sweep** — one domain in, everything tested: deep crawl + robots/sitemap + JS mining + **built-in common-path probing** + **Wayback CDX archive URLs** (dead ones dropped by a **live pre-check**, `--wayback-check-limit` / `--no-wayback-check`) + **parameter discovery** (common param names, reflection-confirmed; with `--stored`/`--blind` also a **stored/blind marker pass** for non-reflecting params), deduped, **all discovered URLs saved to `urls.txt` before scanning** (`--urls-out FILE`, `--urls-only` = fetch+save only, `--no-urls-out` to skip), then **all param'd URLs + GET/POST forms + DOM** scanned with progress + summary | gau/waybackurls + Dalfox + ZAP |
-| **Stored-XSS second-order check** (`--stored`, `--stored-url`, `--stored-wait`) — inject marker+payload, re-fetch same + listing pages; listing/admin check pages are **auto-discovered from the crawl** when no `--stored-url` is given; `--stored-host admin.example.com` also re-checks root + listing/admin paths on **extra hosts**; `--verify` confirms execution on the listing page | Dalfox |
-| **Built-in rate limiting** (`--rate-limit N` req/sec token bucket shared across threads; Chrome verify/render/dynamic page loads count one token each) + `--delay` | Dalfox |
-| **DOM taint tracking** — reassignment/`+=`, concat, template literals, array/object members, destructuring, **function parameters + returns, closures**, known-sanitizer awareness + inline event-handler scan + **postMessage origin-check detector (CWE-346)** + **framework sinks** (React `dangerouslySetInnerHTML`/`__html`, Vue `v-html`, Angular `[innerHTML]`/`ng-bind-html`/`bypassSecurityTrustHtml`, Svelte `{@html}`) + **dynamic `import()` chunk following** (same-origin, 2 rounds) | Burp DOM Invader (static) |
+| **Same-origin crawler** — links, forms, `robots.txt`/`sitemap.xml` seeding, JS-mined API endpoints, concurrent fetching; `--render` loads each page in headless Chrome and collects links/forms from the **post-JS DOM** (SPA routes, JS-injected forms); `--render-interact` also **scrolls + clicks safe buttons/links**; `--render-type` **types into search/text fields + fills safe forms** (search forms submitted, others filled only); `--login-url/--username/--password-env` **fills + submits the login form** in Chrome first (password from env var only, never CLI/logged), `--totp-env` adds the **MFA/TOTP second factor**, and `--login-steps FILE` runs a **multi-step login** (JSON steps, secrets env-named); `--depth` / `--include-subdomains` control scope | OWASP ZAP spider |
+| **`domain` sweep** — one domain in, everything tested: deep crawl + robots/sitemap + JS mining + **built-in common-path probing** + **Wayback CDX archive URLs** (dead ones dropped by a **live pre-check**, default first 1000 param'd-first, `--wayback-check-limit N` / `--wayback-check-all` / `--no-wayback-check`) + **parameter discovery** (common param names, reflection-confirmed; with `--stored`/`--blind` also a **stored/blind marker pass** for non-reflecting params), deduped, **all discovered URLs saved to `urls.txt` before scanning** (`--urls-out FILE`, `--urls-only` = fetch+save only, `--no-urls-out` to skip), then **all param'd URLs + GET/POST forms + DOM** scanned with progress + summary | gau/waybackurls + Dalfox + ZAP |
+| **Stored-XSS second-order check** (`--stored`, `--stored-url`, `--stored-wait`) — inject marker+payload, re-fetch same + listing pages; listing/admin check pages are **auto-discovered from the crawl** when no `--stored-url` is given; `--stored-all-pages` re-checks **every discovered/sitemap page**; `--stored-host admin.example.com` also re-checks root + listing/admin paths on **extra hosts**; `--verify` confirms execution on the listing page | Dalfox |
+| **Built-in rate limiting** (`--rate-limit N` req/sec token bucket shared across threads; Chrome **subresources count and are throttled too** via CDP Fetch interception — every document/script/XHR/image request takes a token) + `--delay` | Dalfox |
+| **DOM taint tracking** — **tokenizer-based** (comments/string contents/regex literals blanked first, template `${}` kept as code, nesting-aware statement splitting): reassignment/`+=`/`\|\|=`/`??=`, multi-declarator `let a=.., b=..`, concat, template literals, optional chaining, array/object members, destructuring (incl. parameters), **function/class/object-method parameters + returns, closures**, known-sanitizer awareness + inline event-handler scan + **postMessage origin-check detector (CWE-346)** + **framework sinks** (React `dangerouslySetInnerHTML`/`__html`, Vue `v-html`, Angular `[innerHTML]`/`ng-bind-html`/`bypassSecurityTrustHtml`, Svelte `{@html}`) + **dynamic `import()` chunk following** (same-origin, 2 rounds; cross-origin scripts/chunks with `--allow-cross-origin-scripts`) | Burp DOM Invader (static) |
 | **Dynamic DOM scan** (`--dynamic` / `--dynamic-dom`) — instrumented headless Chrome, canary in `location.hash`/`search` traced into real sinks | Burp DOM Invader |
 | **Headless-browser verification** (`--verify`) — payload must actually execute | Dalfox |
-| **Blind XSS** — tokenised payloads, multi-context polyglot, DOM-snapshot capture, token→label persistence, built-in collector (`listen`) with **webhook notifications** (`--webhook`) and **tunnel helper** (`--tunnel cloudflared\|ngrok` spawns it if installed and prints the public callback URL) | XSS Hunter |
+| **Blind XSS** — tokenised payloads, multi-context polyglot, DOM-snapshot capture, token→label persistence, built-in collector (`listen`) with **webhook notifications** (`--webhook`) and **tunnel helper** (`--tunnel auto\|cloudflared\|ngrok\|localtunnel` spawns an installed helper — auto tries each in that order, nothing is downloaded — and prints the public callback URL) | XSS Hunter |
 | Text / JSON / **HTML reports with remediation notes**, URL-list + stdin pipeline, `--threads` concurrency | Dalfox |
 
 Accuracy rules: a finding is `reflected_unencoded` only when the exact
@@ -121,6 +121,17 @@ xssferret crawl "https://target.example/" --render-type
 export XF_PW='your-password'
 xssferret domain example.com --render-type \
   --login-url https://example.com/login --username alice --password-env XF_PW
+# MFA: TOTP secret (base32 or otpauth:// URL) from env, code auto-filled
+export XF_TOTP='JBSWY3DPEHPK3PXP'
+xssferret domain example.com --render \
+  --login-url https://example.com/login --username alice \
+  --password-env XF_PW --totp-env XF_TOTP
+# Multi-step login (username page -> tenant page -> TOTP page):
+# JSON steps, every secret named as an env var (examples/login-steps.json)
+xssferret domain example.com --render --login-steps login-steps.json
+# Cross-origin CDN scripts/chunks in DOM taint + JS mining (opt-in):
+xssferret scan "https://target.example/page?q=x" --allow-cross-origin-scripts
+xssferret dom "https://target.example/page" --allow-cross-origin-scripts
 # Pick a color theme (global flag, any command)
 xssferret --theme sunset domain example.com
 xssferret --theme mono scan "https://target.example/search?q=test" 
@@ -139,6 +150,10 @@ xssferret scan "https://target.example/comment?msg=hi" --stored --verify
 # Stored payload renders on a separate admin host? Re-check there too:
 xssferret scan "https://target.example/comment?msg=hi" --stored \
   --stored-host admin.example.com
+# Sitemap-wide: re-check EVERY discovered page, not just listing/admin:
+xssferret domain example.com --stored --stored-all-pages
+# Wayback: live-check every archived URL (default: first 1000):
+xssferret domain example.com --wayback-check-all
 
 # POST form / JSON body parameters
 xssferret scan "https://target.example/submit?msg=hi" --post
@@ -162,8 +177,10 @@ cat urls.txt | xssferret scan --list - --threads 10 --format json
 xssferret blind --callback https://your-id.oast.site --label ticket_subject
 xssferret listen --port 8000 --webhook https://hooks.slack.com/services/XXX
 # no public IP? let xssferret spawn the tunnel and print the callback URL:
-xssferret listen --port 8000 --tunnel cloudflared   # or --tunnel ngrok
-# (needs cloudflared/ngrok installed; otherwise it prints install steps)
+xssferret listen --port 8000 --tunnel auto   # cloudflared -> ngrok -> localtunnel
+xssferret listen --port 8000 --tunnel cloudflared   # or ngrok / localtunnel
+# (needs a tunnel helper installed; nothing is downloaded --
+#  otherwise it prints install steps and keeps collecting locally)
 # …or inject blind payloads during a scan (opt-in)
 xssferret scan "https://target.example/feedback?msg=hi" \
   --blind "https://your-id.oast.site" --blind-inject
@@ -204,8 +221,9 @@ picks the truecolor palette (default `neon`).
 ## How it works
 
 0. **Domain sweep** (`domain`) — Wayback CDX archive URLs (dead ones
-   dropped by a HEAD/GET live pre-check, param'd URLs checked first;
-   `--wayback-check-limit N`, `--no-wayback-check` to skip) + common-path
+   dropped by a HEAD/GET live pre-check, param'd URLs checked first,
+   default limit 1000, bounded concurrency;
+   `--wayback-check-limit N` / `--wayback-check-all` / `--no-wayback-check`) + common-path
    probing seed a deep crawl; JS endpoints are mined; parameter
    discovery probes each unique path once with ~50 common param names
    (distinct markers, reflection = candidate); with `--stored` or
@@ -231,7 +249,10 @@ picks the truecolor palette (default `neon`).
    are submitted), and `--login-url` + `--username` +
    `--password-env` fills and submits the login form once so
    authenticated routes render (password read from the named env
-   var only — never a CLI value, never logged).
+   var only — never a CLI value, never logged); `--totp-env` fills
+   the MFA/TOTP code after the password step, and `--login-steps`
+   runs a JSON multi-step sequence (navigate / fill selector /
+   click / TOTP / wait, secrets always env-named).
 2. **Baseline + WAF fingerprint** — headers/cookies/body matched against
    known WAF signatures so you know when to rotate encoders.
 3. **Reflection + context** — marker probe records *every* context it
@@ -239,11 +260,15 @@ picks the truecolor palette (default `neon`).
    unique markers and classifies exactly what survived.
 4. **Payload confirmation** — context payloads tried most-exploitable
    first; `--encoders` rotates encodings until the raw payload survives.
-5. **DOM analysis** — taint tracking follows
+5. **DOM analysis** — a tokenizer pass blanks comments, string
+   contents and regex literals (template `${}` stays code), then
+   taint tracking follows
    `location.hash` → variable → `innerHTML` through reassignments, `+=`,
-   concat, template literals, array/object members, destructuring,
-   function parameters/returns and closures, **across files** (inline +
-   external same-origin scripts analysed together, including
+   concat, template literals, optional chaining, array/object
+   members, destructuring, function/class/object-method
+   parameters/returns and closures, **across files** (inline +
+   external scripts analysed together — same-origin by default,
+   cross-origin with `--allow-cross-origin-scripts` — including
    **dynamic `import()` chunks** followed two rounds; framework HTML
    bindings — React `dangerouslySetInnerHTML`, Vue `v-html`, Angular
    `[innerHTML]`, Svelte `{@html}` — are flagged as sinks; known
@@ -258,55 +283,75 @@ picks the truecolor palette (default `neon`).
    with label lookup to `blind_xss_hits.jsonl` and can POST each hit to
    a `--webhook` (Slack/Discord/generic JSON).
 8. **Stored XSS** (`--stored`) — injects a unique marker + payload, then
-   re-fetches the same URL and any `--stored-url` listing pages:
+   re-fetches the same URL and the check pages (auto-discovered
+   listing/admin pages, explicit `--stored-url`, extra `--stored-host`
+   hosts, or **every discovered/sitemap page** with
+   `--stored-all-pages`):
    payload verbatim = `stored_unencoded`, marker only =
    `stored_marker_only`. `--verify` loads the listing page in Chrome to
    confirm the stored payload actually executes.
 9. **Rate limiting** — `--rate-limit N` is a token bucket (burst = N)
-   shared across `--threads` and the crawler; `--delay` adds a fixed
-   per-request pause on top.
+   shared across `--threads`, the crawler and Chrome: CDP Fetch
+   interception pauses **every subresource request** (document,
+   scripts, XHR, images) until it takes a token, so browser traffic
+   is throttled for real, not just counted per page load; `--delay`
+   adds a fixed per-request pause on top.
 10. **Report** — text, JSON (pipelines) or self-contained HTML with
    per-category remediation notes.
 
 ## Honest limitations
 
-- Static DOM taint tracking is heuristic, not a full JS AST: it follows
-  function params/returns, closures, concat/template literals,
-  array/object/destructuring, **cross-file** flows and dynamic
-  `import()` chunks (same-origin, 2 rounds), and flags framework
-  HTML bindings (`dangerouslySetInnerHTML`, `v-html`, `[innerHTML]`,
-  `{@html}`) bound to dynamic expressions — but minified/framework
-  internals, cross-origin chunks and unknown sanitizers can still
-  fool it, and a framework binding flag is a lead (the value may be
-  sanitized upstream) — confirm with `--dynamic`.
+- Static DOM taint tracking is tokenizer-based heuristic analysis,
+  not a full JS AST (no oxc/swc): comments/strings/regexes are
+  blanked, template `${}` is code, and it follows
+  function/class/object-method params/returns, closures, concat/
+  template literals, optional chaining, array/object/destructuring,
+  **cross-file** flows and dynamic `import()` chunks (2 rounds;
+  cross-origin scripts/chunks only with
+  `--allow-cross-origin-scripts`), and flags framework HTML bindings
+  (`dangerouslySetInnerHTML`, `v-html`, `[innerHTML]`, `{@html}`)
+  bound to dynamic expressions — but minified/framework internals,
+  `eval`-built code, prototype pollution of the taint set and unknown
+  sanitizers can still fool it, and a framework binding flag is a
+  lead (the value may be sanitized upstream) — confirm with
+  `--dynamic`.
 - `--render` / `--render-interact` / `--render-type` need a local
   Chrome/Chromium. Interact scrolls and clicks safe buttons/links
   (navigation suppressed, destructive labels and form submits
   skipped); type fills search/text-like fields and submits **search
   forms only** (other forms are filled, never submitted, so no data
-  is created). `--login-url` fills one username+password form and
-  submits it once; MFA/CAPTCHA/SSO redirects and multi-step logins
-  are not handled, and a failed login just continues unauthenticated
-  (a warning is printed; the password is never logged).
+  is created). Login supports one username+password form, a TOTP
+  second factor (`--totp-env`), and JSON multi-step sequences
+  (`--login-steps`) — but CAPTCHA, WebAuthn/passkeys, push-approval
+  MFA and SSO redirects to a third-party IdP are not handled, and a
+  failed login just continues unauthenticated (a warning is printed;
+  secrets are never logged).
 - `--stored` auto-discovers listing/admin-looking pages from the
-  crawl, `--stored-url` names pages explicitly, and `--stored-host`
-  re-checks root + listing/admin paths on extra hosts; a stored
-  payload rendering only on some other page/host is still missed.
-- Blind XSS has no hosted SaaS: `listen --tunnel cloudflared|ngrok`
-  spawns your installed tunnel binary and prints the callback URL, or
-  use interact.sh / Burp Collaborator. `--webhook` notifies per hit.
-- `--rate-limit` counts scanner/crawler HTTP requests plus one token
-  per Chrome page load in this process; subresources a page fetches
-  and other tools you run in parallel are not individually counted.
+  crawl, `--stored-url` names pages explicitly, `--stored-host`
+  re-checks extra hosts, and `--stored-all-pages` re-checks every
+  discovered/sitemap page — a stored payload rendering only on a
+  page/host the crawl never reached (auth-walled admin, a different
+  app) is still missed, and all-pages mode costs one request per
+  page per injected parameter.
+- Blind XSS has no hosted SaaS and downloads nothing:
+  `listen --tunnel auto|cloudflared|ngrok|localtunnel` spawns an
+  already-installed tunnel helper (auto tries each in that order)
+  and prints the callback URL, or use interact.sh / Burp
+  Collaborator. `--webhook` notifies per hit.
+- `--rate-limit` counts scanner/crawler HTTP requests and, via CDP
+  Fetch interception, every Chrome subresource request in this
+  process; other tools you run in parallel are not counted, and
+  WebSocket frames after the upgrade handshake are not throttled.
 - `domain` Wayback CDX and common-path probing add requests before
   the crawl (`--no-wayback` / `--no-common-paths` to skip). Archived
-  URLs get a live pre-check (HEAD, GET fallback; first
-  `--wayback-check-limit` URLs, param'd first) and dead ones are
-  dropped — URLs beyond the limit are kept unchecked and may still
-  be dead. Parameter discovery confirms reflecting params directly;
-  the stored/blind marker pass (with `--stored`/`--blind`) confirms
-  stored params on the check pages it re-fetches, while blind-only
-  candidates are unconfirmed until a callback hit arrives.
+  URLs get a live pre-check (HEAD, GET fallback, bounded
+  concurrency; first `--wayback-check-limit` URLs — default 1000,
+  param'd first — or **all** with `--wayback-check-all`) and dead
+  ones are dropped; URLs beyond the limit are kept unchecked and may
+  still be dead. Parameter discovery confirms reflecting params
+  directly; the stored/blind marker pass (with `--stored`/`--blind`)
+  confirms stored params on the check pages it re-fetches, while
+  blind-only candidates are unconfirmed until a callback hit arrives.
 
 ## Roadmap
 
@@ -330,6 +375,10 @@ picks the truecolor palette (default `neon`).
 - [x] Render typing/form fill (`--render-type`) + login form fill (`--login-url/--username/--password-env`)
 - [x] Stored check on extra hosts (`--stored-host`), stored/blind marker param discovery
 - [x] Wayback dead-URL live pre-check, framework DOM sinks, dynamic `import()` following
+- [x] Tokenizer DOM taint (comments/strings/regex blanked, class/object methods), `--allow-cross-origin-scripts`
+- [x] Multi-step login (`--login-steps`) + MFA TOTP (`--totp-env`)
+- [x] Stored sitemap-wide re-check (`--stored-all-pages`), `--tunnel auto` (cloudflared/ngrok/localtunnel)
+- [x] Chrome subresource rate limiting (CDP Fetch), `--wayback-check-all` (default limit 1000)
 
 ## License
 
