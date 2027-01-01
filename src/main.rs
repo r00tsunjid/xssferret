@@ -6,6 +6,7 @@
 //! Authorized testing only. See README.
 
 mod blind;
+mod domain;
 mod context;
 mod crawler;
 mod dom;
@@ -43,6 +44,12 @@ enum Cmd {
         #[arg(long, default_value_t = 10)] timeout: u64,
         /// Render each page in headless Chrome; collect links/forms from post-JS DOM
         #[arg(long)] render: bool,
+        /// With rendering: scroll + click safe buttons/links (implies --render)
+        #[arg(long)] render_interact: bool,
+        /// Max BFS depth from the start URL
+        #[arg(long)] depth: Option<usize>,
+        /// Also crawl subdomains of the target host
+        #[arg(long)] include_subdomains: bool,
         #[arg(long)] chrome_path: Option<String>,
         /// Max requests/second (token bucket, shared across threads; 0 = unlimited)
         #[arg(long, default_value_t = 0.0)] rate_limit: f64,
@@ -71,7 +78,14 @@ enum Cmd {
         #[arg(long, default_value_t = 8000)] port: u16,
         /// POST each hit as JSON to this webhook (Slack/Discord/generic)
         #[arg(long)] webhook: Option<String>,
+        /// Expose the collector via a tunnel helper: cloudflared | ngrok
+        /// (spawned if installed; prints the public callback URL)
+        #[arg(long)] tunnel: Option<String>,
     },
+    /// One domain in, everything tested: deep crawl + robots/sitemap +
+    /// JS mining + common paths + Wayback CDX + parameter discovery,
+    /// then scan ALL param'd URLs + forms + DOM
+    Domain(DomainArgs),
     /// Crawl, then scan every discovered param'd URL + DOM scan
     Full {
         url: String,
@@ -154,7 +168,7 @@ struct ScanArgs {
     /// Concurrent target scans (for --list)
     #[arg(long, default_value_t = 1)] threads: usize,
     /// Max requests/second across all threads (token bucket; 0 = unlimited).
-    /// Browser verify/render page loads are not counted.
+    /// Chrome page loads (verify/render/dynamic) count one token each.
     #[arg(long, default_value_t = 0.0)] rate_limit: f64,
     /// Stored-XSS second-order check: inject marker+payload, then re-fetch
     /// the same URL and any --stored-url listing pages looking for it
@@ -165,6 +179,11 @@ struct ScanArgs {
     #[arg(long, default_value_t = 0)] stored_wait: u64,
     /// (full) Render crawled pages in headless Chrome for post-JS links/forms
     #[arg(long)] render: bool,
+    /// (full/domain) Scroll + click safe buttons/links while rendering
+    #[arg(long)] render_interact: bool,
+    /// Print per-target progress to stderr (domain/full)
+    #[arg(skip)]
+    progress: bool,
     /// Shared token bucket built from --rate-limit (not a CLI flag)
     #[arg(skip)]
     rate_limiter: Option<std::sync::Arc<ratelimit::RateLimiter>>,
@@ -173,6 +192,50 @@ struct ScanArgs {
     /// Write report to this file instead of stdout
     #[arg(long)]
     output: Option<String>,
+}
+
+#[derive(clap::Args, Clone)]
+struct DomainArgs {
+    /// Target domain or URL, e.g. example.com or https://example.com/app
+    target: String,
+    /// Max pages to crawl
+    #[arg(long, default_value_t = 200)] max_pages: usize,
+    /// Max BFS crawl depth
+    #[arg(long, default_value_t = 5)] depth: usize,
+    /// Concurrent target scans
+    #[arg(long, default_value_t = 5)] threads: usize,
+    /// Max requests/second (token bucket incl. Chrome loads; 0 = unlimited)
+    #[arg(long, default_value_t = 0.0)] rate_limit: f64,
+    /// Render pages in headless Chrome (post-JS links/forms)
+    #[arg(long)] render: bool,
+    /// Scroll + click safe buttons/links while rendering (implies --render)
+    #[arg(long)] render_interact: bool,
+    /// Verify findings in headless Chrome (payload must execute)
+    #[arg(long)] verify: bool,
+    #[arg(long, value_enum, default_value_t = Format::Text)] format: Format,
+    #[arg(long)] output: Option<String>,
+    /// Also crawl/test subdomains of the target
+    #[arg(long)] include_subdomains: bool,
+    #[arg(long)] cookie: Option<String>,
+    #[arg(long = "header")] headers: Vec<String>,
+    #[arg(long, default_value_t = 10)] timeout: u64,
+    #[arg(long)] chrome_path: Option<String>,
+    /// Stored-XSS check with listing/admin pages auto-discovered from the crawl
+    #[arg(long)] stored: bool,
+    /// Per-char survival classification on every finding (slower)
+    #[arg(long)] per_char: bool,
+    /// Encoder-bypass rotation when raw payloads are filtered
+    #[arg(long)] encoders: bool,
+    /// Dynamic DOM canary scan per target (needs Chrome, slower)
+    #[arg(long)] dynamic_dom: bool,
+    /// Skip Wayback CDX archive URL fetching
+    #[arg(long)] no_wayback: bool,
+    /// Skip built-in common-path probing
+    #[arg(long)] no_common_paths: bool,
+    /// Skip parameter discovery on discovered paths
+    #[arg(long)] no_param_discovery: bool,
+    /// Cap on scan targets (0 = no cap, test everything found)
+    #[arg(long, default_value_t = 0)] max_scan_targets: usize,
 }
 
 #[derive(Serialize, Default)]
@@ -225,6 +288,8 @@ struct Report {
     summary: BTreeMap<String, usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     crawl: Option<crawler::CrawlReport>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    domain: Option<domain::DomainReport>,
     remediation: BTreeMap<String, String>,
 }
 
@@ -386,23 +451,28 @@ async fn scan_url(client: &reqwest::Client, raw: &str, args: &ScanArgs) -> UrlRe
             rep.status_code = Some(r.code);
             rep.waf_hint = waf::detect(&r.headers, &r.body, r.code);
             rep.dom_hits = dom::grep(&r.body);
-            rep.dom_findings = dom::static_scan_body(&r.body);
-            // external same-origin scripts: cross-line taint too
+            // Cross-file DOM taint: inline + external same-origin scripts
+            // analysed together (helper in lib.js, sink in app.js, ...)
+            let mut scripts: Vec<(String, String)> = Vec::new();
             let mut fetched = 0;
-            for (_o, code, src) in dom::extract_scripts(&r.body) {
-                if code.is_none() && fetched < 10 {
-                    if let Some(src) = src {
+            for (origin, code, src) in dom::extract_scripts(&r.body) {
+                match (code, src) {
+                    (Some(code), _) => scripts.push((origin, code)),
+                    (None, Some(src)) if fetched < 15 => {
                         if let Ok(abs) = base.join(&src) {
                             if abs.host_str() == base.host_str() {
                                 if let Ok(js) = fetch(client, &abs, args).await {
-                                    rep.dom_findings.extend(dom::taint_track(abs.as_str(), &js.body));
+                                    scripts.push((abs.to_string(), js.body));
                                     fetched += 1;
                                 }
                             }
                         }
                     }
+                    _ => {}
                 }
             }
+            rep.dom_findings = dom::taint_track_multi(&scripts);
+            rep.dom_findings.extend(dom::event_handler_scan(&r.body));
         }
         Err(e) => {
             rep.error = Some(format!("{e:#}"));
@@ -641,7 +711,7 @@ async fn verify_findings(targets: &mut [UrlReport], args: &ScanArgs) {
     }
     let timeout = Duration::from_secs(args.verify_timeout);
     let verifier = match verify::Verifier::launch(args.chrome_path.as_deref(), timeout).await {
-        Ok(v) => v,
+        Ok(mut v) => { v.set_rate_limiter(args.rate_limiter.clone()); v }
         Err(e) => {
             eprintln!("warning: --verify skipped: {e}");
             for t in targets.iter_mut() {
@@ -708,6 +778,15 @@ async fn verify_findings(targets: &mut [UrlReport], args: &ScanArgs) {
 fn print_text(report: &Report) -> String {
     let mut s = String::new();
     s.push_str(&format!("xssferret v{}\n", report.version));
+    if let Some(d) = &report.domain {
+        s.push_str(&format!(
+            "Domain sweep: {} | discovered={} crawled={} rendered={} forms={} js_endpoints={} wayback={} common_paths={} params_discovered={} scan_targets={} (POST forms={})\n",
+            d.target, d.discovered_urls, d.crawled_pages, d.rendered_pages,
+            d.forms_found, d.js_endpoints, d.wayback_urls,
+            d.common_paths_found.len(), d.params_discovered.len(),
+            d.scan_targets, d.post_form_targets));
+        for n in &d.notes { s.push_str(&format!("    note: {n}\n")); }
+    }
     for t in &report.targets {
         s.push_str(&format!("\n[*] {} (HTTP {})\n", t.url, t.status_code.map(|c| c.to_string()).unwrap_or_else(|| "-".into())));
         if let Some(w) = &t.waf_hint {
@@ -793,6 +872,12 @@ fn html_report(report: &Report) -> String {
     b.push_str("<!DOCTYPE html><html><head><meta charset=\"utf-8\"><title>xssferret Report</title>");
     b.push_str("<style>body{font-family:system-ui,sans-serif;max-width:1100px;margin:2rem auto;padding:0 1rem;background:#0b0f14;color:#e6edf3}h1,h2{color:#58a6ff}table{border-collapse:collapse;width:100%;margin-bottom:1.2rem}th,td{border:1px solid #30363d;padding:6px 10px;font-size:13px;text-align:left;vertical-align:top}th{background:#161b22}.high{color:#ff7b72;font-weight:bold}code{background:#161b22;padding:2px 4px;border-radius:4px}.remediation{background:#141a21;border-left:3px solid #58a6ff;padding:.6rem 1rem;margin-bottom:1.5rem;font-size:13px}</style></head><body>");
     b.push_str(&format!("<h1>xssferret v{} Report</h1>", report.version));
+    if let Some(d) = &report.domain {
+        b.push_str(&format!("<h2>Domain sweep: {}</h2><p>discovered={} crawled={} rendered={} forms={} JS endpoints={} wayback={} common paths={} params discovered={} scan targets={} (POST forms={})</p>",
+            esc(&d.target), d.discovered_urls, d.crawled_pages, d.rendered_pages,
+            d.forms_found, d.js_endpoints, d.wayback_urls, d.common_paths_found.len(),
+            d.params_discovered.len(), d.scan_targets, d.post_form_targets));
+    }
     if let Some(c) = &report.crawl {
         b.push_str(&format!("<h2>Crawl</h2><p>{} pages, {} forms, {} JS-mined endpoints.</p>",
             c.pages_visited.len(), c.forms_found.len(), c.js_endpoints.len()));
@@ -865,12 +950,20 @@ async fn run_scan(client: &reqwest::Client, urls: Vec<String>, args: &ScanArgs,
         }
         let mut indexed: Vec<(usize, UrlReport)> = Vec::new();
         while let Some(j) = set.join_next().await {
-            if let Ok(x) = j { indexed.push(x); }
+            if let Ok(x) = j {
+                if args.progress {
+                    eprintln!("[scan {}/{}] {}", indexed.len() + 1, urls.len(), x.1.url);
+                }
+                indexed.push(x);
+            }
         }
         indexed.sort_by_key(|(i, _)| *i);
         targets = indexed.into_iter().map(|(_, t)| t).collect();
     } else {
-        for u in &urls { targets.push(scan_url(client, u, args).await); }
+        for (i, u) in urls.iter().enumerate() {
+            if args.progress { eprintln!("[scan {}/{}] {u}", i + 1, urls.len()); }
+            targets.push(scan_url(client, u, args).await);
+        }
     }
     if args.verify || args.dynamic_dom {
         verify_findings(&mut targets, args).await;
@@ -892,7 +985,7 @@ async fn run_scan(client: &reqwest::Client, urls: Vec<String>, args: &ScanArgs,
         *summary.entry("dom_confirmed".into()).or_default() += t.dom_dynamic_hits.len();
     }
     Ok(Report { tool: "xssferret", version: env!("CARGO_PKG_VERSION"),
-        targets, summary, crawl, remediation: remediation() })
+        targets, summary, crawl, domain: None, remediation: remediation() })
 }
 
 fn make_client(timeout: u64) -> Result<reqwest::Client> {
@@ -902,18 +995,198 @@ fn make_client(timeout: u64) -> Result<reqwest::Client> {
         .build()?)
 }
 
+
+/// Build a scan target URL from a discovered form (fields=test).
+fn form_target_url(form: &crawler::Form) -> Option<String> {
+    let mut u = Url::parse(&form.action).ok()?;
+    if form.fields.is_empty() { return None; }
+    let existing: Vec<String> = u.query_pairs().map(|(k, _)| k.into_owned()).collect();
+    for f in &form.fields {
+        if !existing.contains(f) {
+            u.query_pairs_mut().append_pair(f, "test");
+        }
+    }
+    Some(u.to_string())
+}
+
+/// If --stored with no --stored-url, auto-discover listing/admin pages
+/// from crawl results and use them as stored check pages.
+fn stored_autodiscover(scan: &mut ScanArgs, crawl: &crawler::CrawlReport) {
+    if scan.stored && scan.stored_urls.is_empty() {
+        let mut pool = crawl.discovered_urls.clone();
+        pool.extend(crawl.in_scope_urls.iter().cloned());
+        scan.stored_urls = domain::stored_candidate_pages(&pool, 10);
+        if !scan.stored_urls.is_empty() {
+            eprintln!("[stored] auto-discovered {} listing/admin check page(s): {:?}",
+                scan.stored_urls.len(), scan.stored_urls);
+        }
+    }
+}
+
+fn merge_into(base: &mut Report, other: Report) {
+    base.targets.extend(other.targets);
+    for (k, v) in other.summary {
+        if k == "targets" {
+            *base.summary.entry(k).or_default() += v;
+        } else {
+            *base.summary.entry(k).or_default() += v;
+        }
+    }
+}
+
+/// `domain` command: fetch ALL URLs, then test everything.
+async fn run_domain(args: DomainArgs) -> Result<()> {
+    let start = domain::normalize_target(&args.target).map_err(anyhow::Error::msg)?;
+    let rate_limiter = ratelimit::RateLimiter::new(args.rate_limit);
+    let client = make_client(args.timeout)?;
+    let fetcher = crawler::Fetcher { client: &client, cookie: args.cookie.as_deref(),
+        headers: &args.headers, rate_limiter: rate_limiter.clone() };
+    let mut drep = domain::DomainReport { target: start.to_string(), ..Default::default() };
+    eprintln!("=== xssferret domain: {start} ===");
+
+    // 1) Wayback CDX archive URLs (seeds)
+    let mut seeds: Vec<Url> = Vec::new();
+    if !args.no_wayback {
+        eprintln!("[1/5] wayback CDX archive URLs...");
+        let (wb, note) = domain::wayback_urls(&client, &start, args.include_subdomains, 5000, &rate_limiter).await;
+        drep.wayback_urls = wb.len();
+        if let Some(n) = note { drep.notes.push(n.clone()); eprintln!("    note: {n}"); }
+        eprintln!("    {} archived URL(s)", wb.len());
+        seeds.extend(wb.iter().filter_map(|u| Url::parse(u).ok()));
+    }
+    // 2) Common-path probing (seeds)
+    if !args.no_common_paths {
+        eprintln!("[2/5] probing {} common paths...", domain::COMMON_PATHS.len());
+        let found = domain::probe_common_paths(&fetcher, &start).await;
+        eprintln!("    {} path(s) exist (non-404)", found.len());
+        drep.common_paths_found = found.clone();
+        seeds.extend(found.iter().filter_map(|u| Url::parse(u).ok()));
+    }
+    // 3) Deep crawl (robots/sitemap + links + forms + JS mining [+render])
+    eprintln!("[3/5] crawling (max {} pages, depth {}, subdomains={})...",
+        args.max_pages, args.depth, args.include_subdomains);
+    let render_opts = (args.render || args.render_interact).then(|| crawler::RenderOpts {
+        chrome_path: args.chrome_path.clone(),
+        timeout: Duration::from_secs(args.timeout),
+        interact: args.render_interact });
+    let crawl = crawler::crawl_opts(&fetcher, &start, crawler::CrawlOpts {
+        max_pages: args.max_pages,
+        max_depth: Some(args.depth),
+        include_subdomains: args.include_subdomains,
+        render: render_opts,
+        extra_seeds: seeds,
+        progress: true,
+    }).await;
+    if let Some(note) = &crawl.render_note { drep.notes.push(note.clone()); }
+    drep.crawled_pages = crawl.pages_visited.len();
+    drep.rendered_pages = crawl.rendered_pages;
+    drep.forms_found = crawl.forms_found.len();
+    drep.js_endpoints = crawl.js_endpoints.len();
+    eprintln!("    {} pages ({} rendered), {} forms, {} JS endpoints, {} discovered URLs",
+        drep.crawled_pages, drep.rendered_pages, drep.forms_found,
+        drep.js_endpoints, crawl.discovered_urls.len());
+
+    // Collect every URL we know about
+    let mut all_urls: Vec<String> = Vec::new();
+    all_urls.push(start.to_string());
+    all_urls.extend(crawl.discovered_urls.iter().cloned());
+    all_urls.extend(crawl.in_scope_urls.iter().cloned());
+    all_urls.extend(drep.common_paths_found.iter().cloned());
+    for ep in &crawl.js_endpoints {
+        if let Ok(abs) = start.join(ep) { all_urls.push(abs.to_string()); }
+    }
+    let all_urls = domain::dedupe_urls(all_urls);
+    drep.discovered_urls = all_urls.len();
+
+    // 4) Parameter discovery on discovered paths
+    let mut param_targets: Vec<String> = Vec::new();
+    if !args.no_param_discovery {
+        eprintln!("[4/5] parameter discovery ({} common params per path)...", domain::COMMON_PARAMS.len());
+        let (targets, found) = domain::discover_params(&fetcher, &all_urls, 60).await;
+        eprintln!("    {} reflecting parameter(s) discovered", found.len());
+        drep.params_discovered = found;
+        param_targets = targets;
+    } else {
+        eprintln!("[4/5] parameter discovery skipped");
+    }
+
+    // Assemble scan targets: every param'd URL + form targets + DOM pages
+    let mut get_targets: Vec<String> = Vec::new();
+    let mut post_targets: Vec<String> = Vec::new();
+    for u in &all_urls {
+        if let Ok(parsed) = Url::parse(u) {
+            if domain::is_static_asset(&parsed) { continue; }
+            if parsed.query().is_some() || !param_targets.contains(u) {
+                get_targets.push(u.clone());
+            }
+        }
+    }
+    get_targets.extend(param_targets);
+    for form in &crawl.forms_found {
+        if let Some(t) = form_target_url(form) {
+            if form.method == "POST" { post_targets.push(t); } else { get_targets.push(t); }
+        }
+    }
+    let mut get_targets = domain::dedupe_urls(get_targets);
+    let mut post_targets = domain::dedupe_urls(post_targets);
+    if args.max_scan_targets > 0 {
+        get_targets.truncate(args.max_scan_targets);
+        post_targets.truncate(args.max_scan_targets);
+    }
+    drep.scan_targets = get_targets.len() + post_targets.len();
+    drep.post_form_targets = post_targets.len();
+
+    let mut scan = ScanArgs {
+        url: None, list: None, param: None, blind: None, blind_inject: false,
+        reflect_only: false, verify: args.verify,
+        chrome_path: args.chrome_path.clone(), verify_timeout: 15,
+        cookie: args.cookie.clone(), headers: args.headers.clone(),
+        timeout: args.timeout, delay: 0, post: false, json: false,
+        per_char: args.per_char, scan_headers: false, encoders: args.encoders,
+        dynamic_dom: args.dynamic_dom, threads: args.threads.max(1),
+        rate_limit: args.rate_limit, stored: args.stored,
+        stored_urls: Vec::new(), stored_wait: 0,
+        render: args.render, render_interact: args.render_interact,
+        progress: true, rate_limiter: rate_limiter.clone(),
+        format: args.format.clone(), output: args.output.clone(),
+    };
+    stored_autodiscover(&mut scan, &crawl);
+    drep.stored_check_pages = scan.stored_urls.clone();
+
+    // 5) Test everything: GET targets, then POST forms
+    eprintln!("[5/5] scanning {} target(s) ({} POST forms) + DOM...",
+        drep.scan_targets, drep.post_form_targets);
+    let mut report = run_scan(&client, get_targets, &scan, Some(crawl)).await?;
+    if !post_targets.is_empty() {
+        let mut post_scan = scan.clone();
+        post_scan.post = true;
+        let post_report = run_scan(&client, post_targets, &post_scan, None).await?;
+        merge_into(&mut report, post_report);
+    }
+    // DOM-only pages report "no query parameters" -- that is not an error here
+    for t in &mut report.targets {
+        if t.error.as_deref() == Some("no query parameters to test (add ?q=test or --param)") {
+            t.error = None;
+        }
+    }
+    report.domain = Some(drep);
+    output_report(&report, &args.format, &args.output)
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
     match cli.cmd {
-        Cmd::Crawl { url, max_pages, cookie, headers, timeout, render, chrome_path, rate_limit, format, output } => {
+        Cmd::Crawl { url, max_pages, cookie, headers, timeout, render, render_interact, depth, include_subdomains, chrome_path, rate_limit, format, output } => {
             let client = make_client(timeout)?;
             let start = Url::parse(&url).context("bad URL")?;
             let fetcher = crawler::Fetcher { client: &client, cookie: cookie.as_deref(), headers: &headers,
                 rate_limiter: ratelimit::RateLimiter::new(rate_limit) };
-            let render_opts = render.then(|| crawler::RenderOpts {
-                chrome_path, timeout: Duration::from_secs(timeout) });
-            let crawl = crawler::crawl_render(&fetcher, &start, max_pages, render_opts).await;
+            let render_opts = (render || render_interact).then(|| crawler::RenderOpts {
+                chrome_path, timeout: Duration::from_secs(timeout), interact: render_interact });
+            let crawl = crawler::crawl_opts(&fetcher, &start, crawler::CrawlOpts {
+                max_pages, max_depth: depth, include_subdomains,
+                render: render_opts, extra_seeds: Vec::new(), progress: false }).await;
             if let Some(note) = &crawl.render_note { eprintln!("note: {note}"); }
             match format {
                 Format::Json => {
@@ -945,7 +1218,7 @@ async fn main() -> Result<()> {
                 post: false, json: false, per_char: false, scan_headers: false,
                 encoders: false, dynamic_dom: dynamic, threads: 1,
                 rate_limit: 0.0, stored: false, stored_urls: Vec::new(),
-                stored_wait: 0, render: false, rate_limiter: None,
+                stored_wait: 0, render: false, render_interact: false, progress: false, rate_limiter: None,
                 format: format.clone(), output: output.clone(),
             };
             let _ = &mut args;
@@ -956,7 +1229,7 @@ async fn main() -> Result<()> {
             if dynamic { verify_findings(&mut targets, &args).await; }
             let report = Report { tool: "xssferret", version: env!("CARGO_PKG_VERSION"),
                 summary: BTreeMap::from([("targets".into(), 1)]),
-                targets, crawl: None, remediation: remediation() };
+                targets, crawl: None, domain: None, remediation: remediation() };
             output_report(&report, &format, &output)
         }
         Cmd::Blind { callback, label } => {
@@ -966,7 +1239,8 @@ async fn main() -> Result<()> {
             println!("[+] also try placing payloads in headers: {:?}", set.also_try_in_headers);
             Ok(())
         }
-        Cmd::Listen { host, port, webhook } => blind::listen(&host, port, webhook).await,
+        Cmd::Listen { host, port, webhook, tunnel } => blind::listen(&host, port, webhook, tunnel).await,
+        Cmd::Domain(args) => run_domain(args).await,
         Cmd::Full { url, max_pages, max_scan_targets, mut scan } => {
             scan.rate_limiter = ratelimit::RateLimiter::new(scan.rate_limit);
             let client = make_client(scan.timeout)?;
@@ -974,17 +1248,26 @@ async fn main() -> Result<()> {
             println!("=== [1/2] crawl ===");
             let fetcher = crawler::Fetcher { client: &client, cookie: scan.cookie.as_deref(),
                 headers: &scan.headers, rate_limiter: scan.rate_limiter.clone() };
-            let render_opts = scan.render.then(|| crawler::RenderOpts {
+            let render_opts = (scan.render || scan.render_interact).then(|| crawler::RenderOpts {
                 chrome_path: scan.chrome_path.clone(),
-                timeout: Duration::from_secs(scan.timeout) });
-            let crawl = crawler::crawl_render(&fetcher, &start, max_pages, render_opts).await;
+                timeout: Duration::from_secs(scan.timeout),
+                interact: scan.render_interact });
+            let crawl = crawler::crawl_opts(&fetcher, &start, crawler::CrawlOpts {
+                max_pages, render: render_opts, progress: true, ..Default::default() }).await;
+            stored_autodiscover(&mut scan, &crawl);
             println!("[+] {} pages ({} rendered), {} forms, {} JS endpoints",
                 crawl.pages_visited.len(), crawl.rendered_pages,
                 crawl.forms_found.len(), crawl.js_endpoints.len());
             let mut candidates: Vec<String> = vec![url.clone()];
-            for u in &crawl.in_scope_urls {
+            for u in crawl.discovered_urls.iter().chain(crawl.in_scope_urls.iter()) {
                 if u.contains('?') && !candidates.contains(u) { candidates.push(u.clone()); }
             }
+            for form in &crawl.forms_found {
+                if let Some(t) = form_target_url(form) {
+                    if !candidates.contains(&t) { candidates.push(t); }
+                }
+            }
+            scan.progress = true;
             candidates.truncate(max_scan_targets.max(1));
             println!("=== [2/2] scan {} target(s) + DOM ===", candidates.len());
             let report = run_scan(&client, candidates, &scan, Some(crawl)).await?;
@@ -1036,6 +1319,17 @@ async fn main() -> Result<()> {
                 anyhow::bail!("give a URL or --list <file>");
             }
             let client = make_client(args.timeout)?;
+            if args.stored && args.stored_urls.is_empty() {
+                if let Some(first) = urls.first().and_then(|u| Url::parse(u).ok()) {
+                    eprintln!("[stored] auto-discovering listing/admin pages from crawl...");
+                    let fetcher = crawler::Fetcher { client: &client,
+                        cookie: args.cookie.as_deref(), headers: &args.headers,
+                        rate_limiter: args.rate_limiter.clone() };
+                    let crawl = crawler::crawl_opts(&fetcher, &first, crawler::CrawlOpts {
+                        max_pages: 60, max_depth: Some(3), ..Default::default() }).await;
+                    stored_autodiscover(&mut args, &crawl);
+                }
+            }
             let report = run_scan(&client, urls, &args, None).await?;
             output_report(&report, &args.format, &args.output)?;
             Ok(())

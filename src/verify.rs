@@ -121,6 +121,10 @@ pub struct Verifier {
     browser: Browser,
     handler: tokio::task::JoinHandle<()>,
     pub chrome_path: PathBuf,
+    /// Optional shared limiter: one token per browser page load, so
+    /// --rate-limit also counts Chrome traffic (approximately -- a page
+    /// load may fetch subresources, which are not individually counted).
+    rate_limiter: Option<Arc<crate::ratelimit::RateLimiter>>,
 }
 
 impl Verifier {
@@ -181,7 +185,16 @@ impl Verifier {
             browser,
             handler: handle,
             chrome_path: chrome_path.clone(),
+            rate_limiter: None,
         })
+    }
+
+    pub fn set_rate_limiter(&mut self, rl: Option<Arc<crate::ratelimit::RateLimiter>>) {
+        self.rate_limiter = rl;
+    }
+
+    async fn throttle(&self) {
+        if let Some(rl) = &self.rate_limiter { rl.wait().await; }
     }
 
     /// Load `url` (payload already injected) and report whether the
@@ -193,6 +206,7 @@ impl Verifier {
         headers: &[String],
         timeout: Duration,
     ) -> VerifyOutcome {
+        self.throttle().await;
         match tokio::time::timeout(timeout + Duration::from_secs(10), self.verify_inner(url, cookie, headers, timeout)).await {
             Ok(outcome) => outcome,
             Err(_) => VerifyOutcome {
@@ -399,6 +413,7 @@ impl Verifier {
         let base = url.split('#').next().unwrap_or(url).split('?').next().unwrap_or(url);
         let mut hits = Vec::new();
         for suffix in [format!("#{canary}"), format!("?{canary}={canary}")] {
+            self.throttle().await;
             let page = self.browser.new_page("about:blank").await
                 .map_err(|e| format!("could not open page: {e}"))?;
             let _ = page.evaluate_on_new_document(init.as_str()).await;
@@ -422,6 +437,7 @@ impl Verifier {
     /// JS-render a page in headless Chrome and return the post-JS DOM
     /// HTML, so the crawler can collect links/forms that only exist
     /// after scripts run (SPA routes, injected forms).
+    #[allow(dead_code)]
     pub async fn render_page(
         &self,
         url: &str,
@@ -429,6 +445,22 @@ impl Verifier {
         headers: &[String],
         timeout: Duration,
     ) -> Result<String, String> {
+        self.render_page_interact(url, cookie, headers, timeout, false).await
+    }
+
+    /// Like `render_page`, but with `interact` it also scrolls the page
+    /// and clicks safe buttons/links (navigation suppressed, destructive
+    /// labels skipped) so interaction-gated SPA routes/forms appear in
+    /// the returned DOM.
+    pub async fn render_page_interact(
+        &self,
+        url: &str,
+        cookie: Option<&str>,
+        headers: &[String],
+        timeout: Duration,
+        interact: bool,
+    ) -> Result<String, String> {
+        self.throttle().await;
         let page = self.browser.new_page("about:blank").await
             .map_err(|e| format!("could not open page: {e}"))?;
         if let Some(cookie) = cookie {
@@ -470,13 +502,29 @@ impl Verifier {
         }
         // let async rendering / fetch-driven DOM updates settle
         tokio::time::sleep(Duration::from_millis(1200)).await;
+        if interact {
+            let _ = page.evaluate(INTERACT_JS).await;
+            tokio::time::sleep(Duration::from_millis(900)).await;
+        }
         let html = page.evaluate("document.documentElement ? document.documentElement.outerHTML : ''")
             .await.ok()
             .and_then(|r| r.into_value::<String>().ok());
-        let html = match html {
+        let mut html = match html {
             Some(h) if !h.is_empty() => h,
             _ => page.content().await.map_err(|e| format!("could not read rendered DOM: {e}"))?,
         };
+        // SPA interaction may have changed the route; surface it as a link
+        if interact {
+            if let Ok(r) = page.evaluate("location.href").await {
+                if let Ok(current) = r.into_value::<String>() {
+                    if current != url && !current.is_empty() {
+                        html.push_str(&format!(
+                            "\n<a href=\"{}\">xssferret-interacted-route</a>",
+                            current.replace('"', "%22")));
+                    }
+                }
+            }
+        }
         let _ = page.close().await;
         Ok(html)
     }
@@ -510,3 +558,41 @@ mod tests {
         assert!(find_chrome(Some("/definitely/not/a/browser")).is_none());
     }
 }
+
+
+/// Scroll + safe-click script for --render-interact. Link navigation is
+/// suppressed (capture-phase preventDefault; SPA click handlers still
+/// run), destructive-looking controls are skipped, forms never submitted.
+const INTERACT_JS: &str = r#"(() => {
+  const bad = /log\s?out|sign\s?out|delete|remove|destroy|pay|checkout|purchase|submit|unsubscribe|deactivate/i;
+  document.addEventListener('click', e => {
+    const a = e.target.closest && e.target.closest('a[href]');
+    if (a) e.preventDefault();
+  }, true);
+  // scroll through the page (lazy-load / infinite-scroll triggers)
+  const h = Math.max(document.body ? document.body.scrollHeight : 0, 1000);
+  for (let y = 0; y <= h; y += 600) {
+    window.scrollTo(0, y);
+    window.dispatchEvent(new Event('scroll'));
+  }
+  window.scrollTo(0, document.body ? document.body.scrollHeight : 0);
+  // hover/focus reveals menus and tooltips
+  document.querySelectorAll('*').forEach(el => {
+    try { el.dispatchEvent(new MouseEvent('mouseover', {bubbles: true})); } catch (e) {}
+  });
+  // click buttons, tabs, accordions, links (nav suppressed above)
+  const els = document.querySelectorAll(
+    'button, [role="button"], [role="tab"], summary, details, a[href], input[type="button"], .tab, [data-toggle], [aria-expanded]');
+  let clicked = 0;
+  els.forEach(el => {
+    if (clicked >= 60) return;
+    const label = (el.innerText || el.value || el.getAttribute('aria-label') || '');
+    if (bad.test(label)) return;
+    if (el.type === 'submit') return;
+    const form = el.closest && el.closest('form');
+    if (form && el.tagName === 'BUTTON' && (!el.type || el.type === 'submit')) return;
+    try { el.click(); clicked++; } catch (e) {}
+  });
+  window.scrollTo(0, 0);
+  return clicked;
+})()"#;

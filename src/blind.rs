@@ -68,16 +68,93 @@ pub async fn notify_webhook(client: &reqwest::Client, webhook: &str, hit: &serde
     }
 }
 
+fn find_binary(name: &str) -> Option<std::path::PathBuf> {
+    let path = std::env::var_os("PATH")?;
+    std::env::split_paths(&path).map(|d| d.join(name)).find(|p| p.is_file())
+}
+
+/// Extract a public tunnel URL from cloudflared/ngrok output.
+pub fn tunnel_url_from_line(line: &str) -> Option<String> {
+    for token in line.split(|c: char| c.is_whitespace() || c == '"' || c == '|' || c == '=') {
+        let token = token.trim_matches(|c| c == ',' || c == ';');
+        if (token.starts_with("https://") || token.starts_with("http://"))
+            && (token.contains("trycloudflare.com") || token.contains("ngrok"))
+        {
+            return Some(token.trim_end_matches('/').to_string());
+        }
+    }
+    None
+}
+
+/// Spawn a tunnel helper (`cloudflared` or `ngrok`) exposing the local
+/// collector, printing the public callback URL when it appears.
+/// Missing binary => clear install instructions, collector still runs.
+pub fn spawn_tunnel(kind: &str, port: u16) -> Option<tokio::process::Child> {
+    let (bin_name, args, install): (&str, Vec<String>, &str) = match kind {
+        "cloudflared" => ("cloudflared",
+            vec!["tunnel".into(), "--url".into(), format!("http://localhost:{port}")],
+            "install: https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/downloads/ (or: winget install Cloudflare.cloudflared / brew install cloudflared)"),
+        "ngrok" => ("ngrok",
+            vec!["http".into(), port.to_string(), "--log=stdout".into()],
+            "install: https://ngrok.com/download (or: winget install ngrok.ngrok / brew install ngrok), then `ngrok config add-authtoken <token>`"),
+        other => {
+            eprintln!("warning: unknown --tunnel '{other}' (use cloudflared or ngrok); collector runs without a tunnel");
+            return None;
+        }
+    };
+    let Some(bin) = find_binary(bin_name) else {
+        eprintln!("warning: --tunnel {kind}: '{bin_name}' not found on PATH.");
+        eprintln!("  {install}");
+        eprintln!("  then re-run, or expose manually: {bin_name} {} -- collector keeps running locally on port {port}",
+            args.join(" "));
+        return None;
+    };
+    println!("[*] starting tunnel: {} {}", bin.display(), args.join(" "));
+    match tokio::process::Command::new(&bin).args(&args)
+        .stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped())
+        .kill_on_drop(true).spawn()
+    {
+        Ok(mut child) => {
+            for stream in [child.stdout.take().map(|s| Box::new(s) as Box<dyn tokio::io::AsyncRead + Unpin + Send>),
+                           child.stderr.take().map(|s| Box::new(s) as Box<dyn tokio::io::AsyncRead + Unpin + Send>)]
+                .into_iter().flatten()
+            {
+                tokio::spawn(async move {
+                    use tokio::io::AsyncBufReadExt;
+                    let mut lines = tokio::io::BufReader::new(stream).lines();
+                    let mut announced = false;
+                    while let Ok(Some(line)) = lines.next_line().await {
+                        if !announced {
+                            if let Some(url) = tunnel_url_from_line(&line) {
+                                println!("[+] tunnel up: {url}");
+                                println!("[+] use as blind callback: xssferret blind --callback {url} --label <field>");
+                                announced = true;
+                            }
+                        }
+                    }
+                });
+            }
+            Some(child)
+        }
+        Err(e) => {
+            eprintln!("warning: could not start {bin_name}: {e}; collector runs without a tunnel");
+            None
+        }
+    }
+}
+
 /// Minimal HTTP collector: logs GET/POST hits (with token->label lookup)
 /// to blind_xss_hits.jsonl, optionally POSTs each hit to `--webhook`,
 /// and replies with a JS no-op. No built-in tunnel: expose it yourself,
 /// e.g. `cloudflared tunnel --url http://localhost:8000` or ngrok, and
 /// use that public URL as the blind callback.
-pub async fn listen(host: &str, port: u16, webhook: Option<String>) -> Result<()> {
+pub async fn listen(host: &str, port: u16, webhook: Option<String>, tunnel: Option<String>) -> Result<()> {
     let listener = tokio::net::TcpListener::bind((host, port)).await?;
     let client = reqwest::Client::new();
     println!("[*] Blind XSS collector listening on {host}:{port} (hits -> {HITS_LOG}, tokens -> {TOKENS_DB})");
     if let Some(w) = &webhook { println!("[*] webhook notifications -> {w}"); }
+    // keep the tunnel child alive for the collector's lifetime
+    let _tunnel_child = tunnel.as_deref().and_then(|kind| spawn_tunnel(kind, port));
     println!("[*] Ctrl+C to stop");
     loop {
         let (mut sock, addr) = listener.accept().await?;
@@ -116,5 +193,20 @@ pub async fn listen(host: &str, port: u16, webhook: Option<String>) -> Result<()
                 .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/javascript\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: 5\r\n\r\n// ok")
                 .await;
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn parses_tunnel_urls() {
+        assert_eq!(
+            tunnel_url_from_line("|  https://foo-bar.trycloudflare.com  |").as_deref(),
+            Some("https://foo-bar.trycloudflare.com"));
+        assert_eq!(
+            tunnel_url_from_line(r#"lvl=info msg="started tunnel" url=https://abc.ngrok-free.app"#).as_deref(),
+            Some("https://abc.ngrok-free.app"));
+        assert!(tunnel_url_from_line("no url here").is_none());
     }
 }

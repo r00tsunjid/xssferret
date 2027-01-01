@@ -564,16 +564,45 @@ pub fn attr_value(tag: &str, attr: &str) -> Option<String> {
     }
 }
 
-/// Static scan of a page body: inline scripts + inline event handlers.
-/// (External scripts are fetched by the caller and passed to taint_track.)
-pub fn static_scan_body(body: &str) -> Vec<DomFinding> {
-    let mut findings = Vec::new();
-    for (origin, code, _src) in extract_scripts(body) {
-        if let Some(code) = code {
-            findings.extend(taint_track(&origin, &code));
+/// Cross-file taint tracking: analyse inline + external scripts of one
+/// page together, so a function/variable defined in one file and used
+/// at a sink in another is followed. Findings keep the origin of the
+/// script containing the sink line (line offsets are mapped back).
+pub fn taint_track_multi(scripts: &[(String, String)]) -> Vec<DomFinding> {
+    if scripts.len() == 1 {
+        return taint_track(&scripts[0].0, &scripts[0].1);
+    }
+    // Concatenate with a marker comment line per script; remember the
+    // combined-line range each script occupies to restore attribution.
+    let mut combined = String::new();
+    let mut ranges: Vec<(usize, usize, String)> = Vec::new(); // (start_line, end_line, origin) 1-based in combined
+    let mut line = 1usize;
+    for (origin, code) in scripts {
+        combined.push_str(&format!("/* xssferret-file: {origin} */\n"));
+        line += 1;
+        let start = line;
+        combined.push_str(code);
+        if !code.ends_with('\n') { combined.push('\n'); }
+        line += code.matches('\n').count() + usize::from(!code.ends_with('\n'));
+        ranges.push((start, line - 1, origin.clone()));
+        combined.push_str(";\n");
+        line += 1;
+    }
+    let mut findings = taint_track("cross-file", &combined);
+    for f in &mut findings {
+        if let Some((start, _, origin)) = ranges.iter()
+            .find(|(s, e, _)| f.line >= *s && f.line <= *e)
+        {
+            f.line = f.line - start + 1;
+            f.script = origin.clone();
         }
     }
-    // inline event-handler attributes containing source+sink
+    findings
+}
+
+/// Inline event-handler attributes containing source+sink.
+pub fn event_handler_scan(body: &str) -> Vec<DomFinding> {
+    let mut findings = Vec::new();
     let lower = body.to_ascii_lowercase();
     for handler in ["onclick=", "onerror=", "onload=", "onmouseover=", "onfocus=", "oninput=", "onchange="] {
         let mut pos = 0;
@@ -595,6 +624,18 @@ pub fn static_scan_body(body: &str) -> Vec<DomFinding> {
             pos = start + handler.len();
         }
     }
+    findings
+}
+
+/// Static scan of a page body: inline scripts (cross-file together) +
+/// inline event handlers. External scripts are fetched by the caller
+/// and combined via taint_track_multi.
+#[allow(dead_code)]
+pub fn static_scan_body(body: &str) -> Vec<DomFinding> {
+    let inline: Vec<(String, String)> = extract_scripts(body).into_iter()
+        .filter_map(|(origin, code, _)| code.map(|c| (origin, c))).collect();
+    let mut findings = taint_track_multi(&inline);
+    findings.extend(event_handler_scan(body));
     findings
 }
 
@@ -646,6 +687,19 @@ mod taint_tests {
         assert!(!high(code3).is_empty(), "{:?}", taint_track("i", code3));
         let code4 = "var a = [location.hash];\nconst [x] = a;\nel.innerHTML = x;";
         assert!(!high(code4).is_empty());
+    }
+    #[test]
+    fn cross_file_taint() {
+        // helper defined in lib.js, sink in app.js
+        let scripts = vec![
+            ("lib.js".to_string(), "function show(v){ el.innerHTML = v; }\nvar q = location.hash;".to_string()),
+            ("app.js".to_string(), "show(q);\nvar out = q;\ndocument.write(out);".to_string()),
+        ];
+        let f: Vec<_> = taint_track_multi(&scripts).into_iter()
+            .filter(|x| x.confidence == "high").collect();
+        assert!(!f.is_empty(), "{f:?}");
+        assert!(f.iter().all(|x| x.script == "lib.js" || x.script == "app.js"), "{f:?}");
+        assert!(f.iter().any(|x| x.script == "app.js"), "{f:?}");
     }
     #[test]
     fn sanitizer_and_clean_reassignment() {

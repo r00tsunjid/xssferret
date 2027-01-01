@@ -18,12 +18,20 @@ pub struct Form {
     pub page: String,
     pub action: String,
     pub fields: Vec<String>,
+    /// GET | POST (from the form's method attribute, default GET)
+    #[serde(default = "default_method")]
+    pub method: String,
 }
+#[allow(dead_code)]
+fn default_method() -> String { "GET".into() }
 #[derive(Serialize, Default, Clone)]
 pub struct CrawlReport {
     pub pages_visited: Vec<Page>,
     pub forms_found: Vec<Form>,
     pub in_scope_urls: Vec<String>,
+    /// Every in-scope URL discovered (links/seeds), visited or not
+    #[serde(default)]
+    pub discovered_urls: Vec<String>,
     pub js_endpoints: Vec<String>,
     /// Pages successfully JS-rendered (--render)
     pub rendered_pages: usize,
@@ -36,6 +44,35 @@ pub struct CrawlReport {
 pub struct RenderOpts {
     pub chrome_path: Option<String>,
     pub timeout: std::time::Duration,
+    /// Scroll + click safe buttons/links while rendering
+    pub interact: bool,
+}
+
+/// Full crawl options (domain sweep). `crawl_render` wraps defaults.
+#[derive(Default)]
+pub struct CrawlOpts {
+    pub max_pages: usize,
+    /// Max BFS depth from the start URL (None = unlimited)
+    pub max_depth: Option<usize>,
+    pub include_subdomains: bool,
+    pub render: Option<RenderOpts>,
+    /// Extra seed URLs (wayback / common paths / JS endpoints)
+    pub extra_seeds: Vec<Url>,
+    pub progress: bool,
+}
+
+/// Is `url` in scope for a crawl rooted at `root_host`?
+pub fn in_scope(url: &Url, root_host: &str, include_subdomains: bool) -> bool {
+    match url.host_str() {
+        Some(h) => h == root_host
+            || (include_subdomains && h.ends_with(&format!(".{root_host}"))),
+        None => false,
+    }
+}
+
+/// Root host for subdomain scoping: strip a leading www.
+pub fn root_host(host: &str) -> &str {
+    host.strip_prefix("www.").unwrap_or(host)
 }
 
 fn normalize(u: &Url) -> String {
@@ -120,20 +157,25 @@ fn extract_forms(page: &Url, body: &str) -> Vec<Form> {
         } else {
             page.join(&action_raw).map(|u| u.to_string()).unwrap_or(action_raw)
         };
+        let method = crate::dom::attr_value(tag, "method")
+            .map(|m| m.to_ascii_uppercase()).filter(|m| m == "POST")
+            .unwrap_or_else(|| "GET".into());
         let end = lower[start..].find("</form").map(|e| start + e).unwrap_or(body.len());
         let inner = &body[start..end];
         let inner_lower = inner.to_ascii_lowercase();
         let mut fields = Vec::new();
-        let mut p = 0;
-        while let Some(r) = inner_lower[p..].find("<input") {
-            let s = p + r;
-            let e = inner_lower[s..].find('>').map(|x| s + x).unwrap_or(inner.len());
-            if let Some(name) = crate::dom::attr_value(&inner[s..e], "name") {
-                fields.push(name);
+        for tagname in ["<input", "<textarea", "<select"] {
+            let mut p = 0;
+            while let Some(r) = inner_lower[p..].find(tagname) {
+                let s = p + r;
+                let e = inner_lower[s..].find('>').map(|x| s + x).unwrap_or(inner.len());
+                if let Some(name) = crate::dom::attr_value(&inner[s..e], "name") {
+                    if !fields.contains(&name) { fields.push(name); }
+                }
+                p = s + tagname.len();
             }
-            p = s + 6;
         }
-        forms.push(Form { page: page.to_string(), action, fields });
+        forms.push(Form { page: page.to_string(), action, fields, method });
         pos = end + 6;
     }
     forms
@@ -221,12 +263,21 @@ pub async fn crawl(f: &Fetcher<'_>, start: &Url, max_pages: usize) -> CrawlRepor
 pub async fn crawl_render(
     f: &Fetcher<'_>, start: &Url, max_pages: usize, render: Option<RenderOpts>,
 ) -> CrawlReport {
+    crawl_opts(f, start, CrawlOpts { max_pages, render, ..Default::default() }).await
+}
+
+pub async fn crawl_opts(f: &Fetcher<'_>, start: &Url, opts: CrawlOpts) -> CrawlReport {
     let host = start.host_str().unwrap_or("").to_string();
+    let root = root_host(&host).to_string();
+    let scope = |u: &Url| in_scope(u, &root, opts.include_subdomains)
+        || u.host_str() == Some(host.as_str());
+    let max_pages = opts.max_pages.max(1);
     let mut report = CrawlReport::default();
-    let verifier = match &render {
-        Some(opts) => match crate::verify::Verifier::launch(
-            opts.chrome_path.as_deref(), opts.timeout).await {
-            Ok(v) => {
+    let verifier = match &opts.render {
+        Some(ro) => match crate::verify::Verifier::launch(
+            ro.chrome_path.as_deref(), ro.timeout).await {
+            Ok(mut v) => {
+                v.set_rate_limiter(f.rate_limiter.clone());
                 eprintln!("rendering pages in headless Chrome ({})...", v.chrome_path.display());
                 Some(v)
             }
@@ -239,23 +290,32 @@ pub async fn crawl_render(
         None => None,
     };
     let mut seen: BTreeSet<String> = BTreeSet::new();
+    let mut discovered: BTreeSet<String> = BTreeSet::new();
     let mut js_endpoints: BTreeSet<String> = BTreeSet::new();
     let mut level: Vec<Url> = vec![start.clone()];
-    for u in seeds(f, start).await {
-        if u.host_str() == Some(&host) {
+    for u in seeds(f, start).await.into_iter().chain(opts.extra_seeds.iter().cloned()) {
+        if scope(&u) {
+            discovered.insert(normalize(&u));
             level.push(u);
         }
     }
+    discovered.insert(normalize(start));
+    let mut depth = 0usize;
     while !level.is_empty() && seen.len() < max_pages {
+        if let Some(max_depth) = opts.max_depth {
+            if depth > max_depth { break; }
+        }
         level.retain(|u| !seen.contains(&normalize(u)));
-        // full dedup (rendered DOM repeats static links non-adjacently)
         let mut uniq = BTreeSet::new();
         level.retain(|u| uniq.insert(normalize(u)));
         level.truncate(max_pages - seen.len());
         if level.is_empty() {
             break;
         }
-        // concurrent per-level fetching
+        if opts.progress {
+            eprintln!("[crawl] depth {depth}: fetching {} page(s) ({} visited, {} discovered)",
+                level.len(), seen.len(), discovered.len());
+        }
         let mut set = tokio::task::JoinSet::new();
         for u in level.drain(..) {
             seen.insert(normalize(&u));
@@ -278,13 +338,14 @@ pub async fn crawl_render(
             }) || body.to_ascii_lowercase().contains("<html");
             if is_html {
                 fetched.push((url, code, body));
+            } else {
+                report.pages_visited.push(Page { url: url.to_string(), status: code });
             }
         }
         for (url, code, mut body) in fetched {
             report.pages_visited.push(Page { url: url.to_string(), status: code });
-            // JS rendering: merge post-JS DOM into what we extract from
-            if let (Some(v), Some(opts)) = (&verifier, &render) {
-                match v.render_page(url.as_str(), f.cookie, f.headers, opts.timeout).await {
+            if let (Some(v), Some(ro)) = (&verifier, &opts.render) {
+                match v.render_page_interact(url.as_str(), f.cookie, f.headers, ro.timeout, ro.interact).await {
                     Ok(rendered) => {
                         report.rendered_pages += 1;
                         body.push_str("\n<!-- xssferret rendered DOM -->\n");
@@ -297,19 +358,27 @@ pub async fn crawl_render(
             }
             for link in extract_links(&body) {
                 if let Ok(abs) = url.join(&link) {
-                    if abs.host_str() == Some(&host) && !seen.contains(&normalize(&abs)) {
-                        next.push(abs);
+                    if scope(&abs) && matches!(abs.scheme(), "http" | "https") {
+                        discovered.insert(normalize(&abs));
+                        if !seen.contains(&normalize(&abs)) {
+                            next.push(abs);
+                        }
                     }
                 }
             }
-            report.forms_found.extend(extract_forms(&url, &body));
-            // JS endpoint mining: inline + same-origin external scripts
+            let forms = extract_forms(&url, &body);
+            for form in &forms {
+                if let Ok(abs) = Url::parse(&form.action) {
+                    if scope(&abs) { discovered.insert(normalize(&abs)); }
+                }
+            }
+            report.forms_found.extend(forms);
             for (_origin, code, src) in crate::dom::extract_scripts(&body) {
                 if let Some(code) = code {
                     js_endpoints.extend(mine_js(&code));
                 } else if let Some(src) = src {
                     if let Ok(abs) = url.join(&src) {
-                        if abs.host_str() == Some(&host) {
+                        if scope(&abs) {
                             if let Some((_, js, _)) = f.get(&abs).await {
                                 js_endpoints.extend(mine_js(&js));
                             }
@@ -319,9 +388,15 @@ pub async fn crawl_render(
             }
         }
         level = next;
+        depth += 1;
     }
     if let Some(v) = verifier { v.close().await; }
+    // dedupe forms (rendered DOM repeats static forms)
+    let mut form_keys = BTreeSet::new();
+    report.forms_found.retain(|fm| form_keys.insert(
+        format!("{}|{}|{}|{}", fm.page, fm.action, fm.method, fm.fields.join(","))));
     report.in_scope_urls = seen.into_iter().collect();
+    report.discovered_urls = discovered.into_iter().collect();
     report.js_endpoints = js_endpoints.into_iter().collect();
     report
 }
@@ -329,6 +404,15 @@ pub async fn crawl_render(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn scope_checks() {
+        let u = |s: &str| Url::parse(s).unwrap();
+        assert!(in_scope(&u("https://example.com/a"), "example.com", false));
+        assert!(!in_scope(&u("https://api.example.com/a"), "example.com", false));
+        assert!(in_scope(&u("https://api.example.com/a"), "example.com", true));
+        assert!(!in_scope(&u("https://badexample.com/a"), "example.com", true));
+        assert_eq!(root_host("www.example.com"), "example.com");
+    }
     #[test]
     fn mines_endpoints() {
         let js = r#"fetch("/api/users"); axios.get('/v1/items'); const x="/graphql";"#;
