@@ -2,7 +2,7 @@
 
 [![Rust](https://img.shields.io/badge/Rust-stable-orange?logo=rust)](https://rustup.rs)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Version](https://img.shields.io/badge/version-0.7.0-green.svg)](Cargo.toml)
+[![Version](https://img.shields.io/badge/version-0.8.0-green.svg)](Cargo.toml)
 
 A fast, single-binary Rust XSS scanner that combines the best techniques
 from Dalfox, XSStrike, kxss/Gxss, Burp DOM Invader, XSS Hunter and
@@ -16,13 +16,19 @@ headless-browser confirmation in one CLI.
   \  / \___ \___ \| |_  |  _| | |_) | |_) |  _|   | |
   /  \  ___) |__) |  _| | |___|  _ <|  _ <| |___  | |
  /_/\_\|____/____/|_|   |_____|_| \_\_| \_\_____| |_|
-────────────────────────────────────────────────────────
-  xssferret — Rust XSS scanner · authorized testing only
-  Author  : Sunjid Ahmed
-  GitHub  : https://github.com/r00tsunjid
-  Version : 0.7.0
-────────────────────────────────────────────────────────
+╭────────────────────────────────────────────────────────────╮
+│ 🦀 xssferret — Rust XSS scanner                           │
+│ authorized testing only · reflected/DOM/stored/blind      │
+│ Author  : Sunjid Ahmed                                    │
+│ GitHub  : https://github.com/r00tsunjid                   │
+│ Version : 0.8.0                                           │
+│ Theme   : neon                                            │
+╰────────────────────────────────────────────────────────────╯
 ```
+
+(In a terminal the logo is a per-character **truecolor gradient** and
+the panel border is gradient too — pick a palette with
+`--theme neon|ocean|sunset|mono`.)
 
 **Author:** Sunjid Ahmed · **GitHub:** https://github.com/r00tsunjid
 
@@ -37,7 +43,7 @@ illegal. The author accepts no liability for misuse.
 
 | Feature | Inspired by |
 |---|---|
-| **Professional CLI theme** — gradient ASCII banner (author/GitHub/version) on startup + `--help`, colorized findings (`[VULN]` red, `[OK]` green, `[info]` cyan, `[warn]` yellow), styled progress steps + progress bar; honors `NO_COLOR`, `TERM=dumb` and non-TTY pipes (stdout/JSON stay clean), `--color auto\|always\|never`, `--no-banner` | Dalfox / XSStrike CLI |
+| **Colorful CLI theme** — per-character **truecolor gradient** ASCII banner + boxed info panel (author/GitHub/version/theme) on startup + `--help`, `--theme neon\|ocean\|sunset\|mono`, icon tags (`[✖ VULN]`, `[✔ OK]`, `[⚠ warn]`), gradient progress bar, boxed summary table; honors `NO_COLOR`, `TERM=dumb` and non-TTY pipes (stdout/JSON stay clean), `--color auto\|always\|never`, `--no-banner` | Dalfox / XSStrike CLI |
 | Reflection check + **per-char survival classification** (`raw` / `entity_encoded` / `url_encoded` / `stripped` / `transformed`, `--per-char`) | kxss / Gxss |
 | **Multi-context detection** — every context a value lands in (HTML, attribute ×3, script, comment, URL attr, CSS), priority-ordered | XSStrike |
 | Context-aware payload fuzzing across all contexts, confirmed only on verbatim unencoded reflection | XSStrike / Dalfox |
@@ -46,11 +52,11 @@ illegal. The author accepts no liability for misuse.
 | **WAF fingerprinting** (Cloudflare, Akamai, Sucuri, Imperva, AWS WAF, ModSecurity) | XSStrike |
 | GET, **POST form and POST JSON** parameter testing (`--post`, `--json`) | Dalfox |
 | **Header reflection** check — User-Agent / Referer / X-Forwarded-For (`--scan-headers`) | XSS Hunter |
-| **Same-origin crawler** — links, forms, `robots.txt`/`sitemap.xml` seeding, JS-mined API endpoints, concurrent fetching; `--render` loads each page in headless Chrome and collects links/forms from the **post-JS DOM** (SPA routes, JS-injected forms); `--render-interact` also **scrolls + clicks safe buttons/links**; `--depth` / `--include-subdomains` control scope | OWASP ZAP spider |
-| **`domain` sweep** — one domain in, everything tested: deep crawl + robots/sitemap + JS mining + **built-in common-path probing** + **Wayback CDX archive URLs** + **parameter discovery** (common param names, reflection-confirmed), deduped, **all discovered URLs saved to `urls.txt` before scanning** (`--urls-out FILE`, `--urls-only` = fetch+save only, `--no-urls-out` to skip), then **all param'd URLs + GET/POST forms + DOM** scanned with progress + summary | gau/waybackurls + Dalfox + ZAP |
-| **Stored-XSS second-order check** (`--stored`, `--stored-url`, `--stored-wait`) — inject marker+payload, re-fetch same + listing pages; listing/admin check pages are **auto-discovered from the crawl** when no `--stored-url` is given; `--verify` confirms execution on the listing page | Dalfox |
+| **Same-origin crawler** — links, forms, `robots.txt`/`sitemap.xml` seeding, JS-mined API endpoints, concurrent fetching; `--render` loads each page in headless Chrome and collects links/forms from the **post-JS DOM** (SPA routes, JS-injected forms); `--render-interact` also **scrolls + clicks safe buttons/links**; `--render-type` **types into search/text fields + fills safe forms** (search forms submitted, others filled only); `--login-url/--username/--password-env` **fills + submits the login form** in Chrome first (password from env var only, never CLI/logged); `--depth` / `--include-subdomains` control scope | OWASP ZAP spider |
+| **`domain` sweep** — one domain in, everything tested: deep crawl + robots/sitemap + JS mining + **built-in common-path probing** + **Wayback CDX archive URLs** (dead ones dropped by a **live pre-check**, `--wayback-check-limit` / `--no-wayback-check`) + **parameter discovery** (common param names, reflection-confirmed; with `--stored`/`--blind` also a **stored/blind marker pass** for non-reflecting params), deduped, **all discovered URLs saved to `urls.txt` before scanning** (`--urls-out FILE`, `--urls-only` = fetch+save only, `--no-urls-out` to skip), then **all param'd URLs + GET/POST forms + DOM** scanned with progress + summary | gau/waybackurls + Dalfox + ZAP |
+| **Stored-XSS second-order check** (`--stored`, `--stored-url`, `--stored-wait`) — inject marker+payload, re-fetch same + listing pages; listing/admin check pages are **auto-discovered from the crawl** when no `--stored-url` is given; `--stored-host admin.example.com` also re-checks root + listing/admin paths on **extra hosts**; `--verify` confirms execution on the listing page | Dalfox |
 | **Built-in rate limiting** (`--rate-limit N` req/sec token bucket shared across threads; Chrome verify/render/dynamic page loads count one token each) + `--delay` | Dalfox |
-| **DOM taint tracking** — reassignment/`+=`, concat, template literals, array/object members, destructuring, **function parameters + returns, closures**, known-sanitizer awareness + inline event-handler scan + **postMessage origin-check detector (CWE-346)** | Burp DOM Invader (static) |
+| **DOM taint tracking** — reassignment/`+=`, concat, template literals, array/object members, destructuring, **function parameters + returns, closures**, known-sanitizer awareness + inline event-handler scan + **postMessage origin-check detector (CWE-346)** + **framework sinks** (React `dangerouslySetInnerHTML`/`__html`, Vue `v-html`, Angular `[innerHTML]`/`ng-bind-html`/`bypassSecurityTrustHtml`, Svelte `{@html}`) + **dynamic `import()` chunk following** (same-origin, 2 rounds) | Burp DOM Invader (static) |
 | **Dynamic DOM scan** (`--dynamic` / `--dynamic-dom`) — instrumented headless Chrome, canary in `location.hash`/`search` traced into real sinks | Burp DOM Invader |
 | **Headless-browser verification** (`--verify`) — payload must actually execute | Dalfox |
 | **Blind XSS** — tokenised payloads, multi-context polyglot, DOM-snapshot capture, token→label persistence, built-in collector (`listen`) with **webhook notifications** (`--webhook`) and **tunnel helper** (`--tunnel cloudflared\|ngrok` spawns it if installed and prints the public callback URL) | XSS Hunter |
@@ -109,6 +115,15 @@ xssferret crawl "https://target.example/" --max-pages 40
 xssferret crawl "https://target.example/" --urls-out crawl-urls.txt
 # SPA? Render JS in headless Chrome first, politely (5 req/sec max)
 xssferret crawl "https://target.example/" --max-pages 40 --render --rate-limit 5
+# Type into search fields + fill forms while rendering (search submitted)
+xssferret crawl "https://target.example/" --render-type
+# Authenticated crawl: login form filled in Chrome (password from env only)
+export XF_PW='your-password'
+xssferret domain example.com --render-type \
+  --login-url https://example.com/login --username alice --password-env XF_PW
+# Pick a color theme (global flag, any command)
+xssferret --theme sunset domain example.com
+xssferret --theme mono scan "https://target.example/search?q=test" 
 
 # Scan: reflection + multi-context + payload fuzzing
 xssferret scan "https://target.example/search?q=test"
@@ -121,6 +136,9 @@ xssferret scan "https://target.example/search?q=test" \
 # Stored XSS: inject, then re-check listing pages (+ browser-verify).
 # No --stored-url? Listing/admin pages are auto-discovered by crawling.
 xssferret scan "https://target.example/comment?msg=hi" --stored --verify
+# Stored payload renders on a separate admin host? Re-check there too:
+xssferret scan "https://target.example/comment?msg=hi" --stored \
+  --stored-host admin.example.com
 
 # POST form / JSON body parameters
 xssferret scan "https://target.example/submit?msg=hi" --post
@@ -180,14 +198,21 @@ Run `xssferret <command> --help` for all options (`--timeout`, `--delay`,
 Global UI flags (any command): `--no-banner` hides the banner;
 `--color auto|always|never` controls ANSI colors (`auto` = TTY only and
 honors `NO_COLOR`; banner/progress go to stderr, so JSON reports and
-payload piping on stdout stay clean).
+payload piping on stdout stay clean); `--theme neon|ocean|sunset|mono`
+picks the truecolor palette (default `neon`).
 
 ## How it works
 
-0. **Domain sweep** (`domain`) — Wayback CDX archive URLs + common-path
+0. **Domain sweep** (`domain`) — Wayback CDX archive URLs (dead ones
+   dropped by a HEAD/GET live pre-check, param'd URLs checked first;
+   `--wayback-check-limit N`, `--no-wayback-check` to skip) + common-path
    probing seed a deep crawl; JS endpoints are mined; parameter
    discovery probes each unique path once with ~50 common param names
-   (distinct markers, reflection = candidate); everything is deduped
+   (distinct markers, reflection = candidate); with `--stored` or
+   `--blind` a second **stored/blind marker pass** plants a distinct
+   marker per param and re-fetches listing pages, so non-reflecting
+   stored params are found too (blind beacons mark candidates);
+   everything is deduped
    (path + param-name set). **All discovered URLs are written to
    `urls.txt`** (one per line, exact-deduped; `--urls-out FILE` to
    rename, `--no-urls-out` to skip) right after the crawl and again
@@ -201,6 +226,12 @@ payload piping on stdout stay clean).
    XHR, `/api/` paths) are collected for follow-up. `--render` also loads
    every page in headless Chrome and extracts links/forms from the
    post-JS DOM, so SPA-injected routes and forms are found.
+   `--render-interact` scrolls/clicks, `--render-type` types into
+   search/text fields and fills safe form fields (only search forms
+   are submitted), and `--login-url` + `--username` +
+   `--password-env` fills and submits the login form once so
+   authenticated routes render (password read from the named env
+   var only — never a CLI value, never logged).
 2. **Baseline + WAF fingerprint** — headers/cookies/body matched against
    known WAF signatures so you know when to rotate encoders.
 3. **Reflection + context** — marker probe records *every* context it
@@ -212,8 +243,12 @@ payload piping on stdout stay clean).
    `location.hash` → variable → `innerHTML` through reassignments, `+=`,
    concat, template literals, array/object members, destructuring,
    function parameters/returns and closures, **across files** (inline +
-   external same-origin scripts analysed together; known sanitizers like
-   `DOMPurify.sanitize` clear taint), flags `postMessage` handlers
+   external same-origin scripts analysed together, including
+   **dynamic `import()` chunks** followed two rounds; framework HTML
+   bindings — React `dangerouslySetInnerHTML`, Vue `v-html`, Angular
+   `[innerHTML]`, Svelte `{@html}` — are flagged as sinks; known
+   sanitizers like `DOMPurify.sanitize` clear taint), flags
+   `postMessage` handlers
    using `event.data` without an `event.origin` check, and
    `--dynamic` confirms real flows in instrumented headless Chrome.
 6. **Browser verification** (`--verify`) — confirmed payloads replayed
@@ -237,18 +272,26 @@ payload piping on stdout stay clean).
 
 - Static DOM taint tracking is heuristic, not a full JS AST: it follows
   function params/returns, closures, concat/template literals,
-  array/object/destructuring and **cross-file** flows (inline +
-  external scripts together), but minified/framework internals
-  (React/Vue render paths), dynamic imports and unknown sanitizers can
-  still fool it — confirm with `--dynamic`.
-- `--render` / `--render-interact` need a local Chrome/Chromium.
-  Interact scrolls and clicks safe buttons/links (navigation
-  suppressed, destructive labels and form submits skipped), but it
-  does not log in (cookie/header auth only), type into fields, or
-  solve CAPTCHAs — auth-gated SPA routes can still be missed.
+  array/object/destructuring, **cross-file** flows and dynamic
+  `import()` chunks (same-origin, 2 rounds), and flags framework
+  HTML bindings (`dangerouslySetInnerHTML`, `v-html`, `[innerHTML]`,
+  `{@html}`) bound to dynamic expressions — but minified/framework
+  internals, cross-origin chunks and unknown sanitizers can still
+  fool it, and a framework binding flag is a lead (the value may be
+  sanitized upstream) — confirm with `--dynamic`.
+- `--render` / `--render-interact` / `--render-type` need a local
+  Chrome/Chromium. Interact scrolls and clicks safe buttons/links
+  (navigation suppressed, destructive labels and form submits
+  skipped); type fills search/text-like fields and submits **search
+  forms only** (other forms are filled, never submitted, so no data
+  is created). `--login-url` fills one username+password form and
+  submits it once; MFA/CAPTCHA/SSO redirects and multi-step logins
+  are not handled, and a failed login just continues unauthenticated
+  (a warning is printed; the password is never logged).
 - `--stored` auto-discovers listing/admin-looking pages from the
-  crawl (or use `--stored-url`); a stored payload rendering only on a
-  page the crawl never reached (e.g. a separate admin host) is missed.
+  crawl, `--stored-url` names pages explicitly, and `--stored-host`
+  re-checks root + listing/admin paths on extra hosts; a stored
+  payload rendering only on some other page/host is still missed.
 - Blind XSS has no hosted SaaS: `listen --tunnel cloudflared|ngrok`
   spawns your installed tunnel binary and prints the callback URL, or
   use interact.sh / Burp Collaborator. `--webhook` notifies per hit.
@@ -256,11 +299,14 @@ payload piping on stdout stay clean).
   per Chrome page load in this process; subresources a page fetches
   and other tools you run in parallel are not individually counted.
 - `domain` Wayback CDX and common-path probing add requests before
-  the crawl (`--no-wayback` / `--no-common-paths` to skip); archived
-  URLs may be dead — they are crawl seeds/scan candidates, and dead
-  ones simply fail to fetch. Parameter discovery only confirms
-  *reflecting* params; non-reflecting stored/blind params need forms
-  or manual testing.
+  the crawl (`--no-wayback` / `--no-common-paths` to skip). Archived
+  URLs get a live pre-check (HEAD, GET fallback; first
+  `--wayback-check-limit` URLs, param'd first) and dead ones are
+  dropped — URLs beyond the limit are kept unchecked and may still
+  be dead. Parameter discovery confirms reflecting params directly;
+  the stored/blind marker pass (with `--stored`/`--blind`) confirms
+  stored params on the check pages it re-fetches, while blind-only
+  candidates are unconfirmed until a callback hit arrives.
 
 ## Roadmap
 
@@ -280,6 +326,10 @@ payload piping on stdout stay clean).
 - [x] Discovered-URLs file (`domain`/`crawl --urls-out`, default `urls.txt`; `--urls-only`)
 - [x] Professional CLI theme (banner + author/GitHub, colorized findings/progress, `NO_COLOR` aware)
 - [x] Manual payload crafting (`--payload`/`--payload-file`/`--payload-template`, `payloads --tag/--event/--attr/--encode`)
+- [x] Truecolor gradient themes (`--theme neon|ocean|sunset|mono`, boxed panel + summary table)
+- [x] Render typing/form fill (`--render-type`) + login form fill (`--login-url/--username/--password-env`)
+- [x] Stored check on extra hosts (`--stored-host`), stored/blind marker param discovery
+- [x] Wayback dead-URL live pre-check, framework DOM sinks, dynamic `import()` following
 
 ## License
 
