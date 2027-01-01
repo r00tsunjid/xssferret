@@ -47,8 +47,17 @@ static DOM hits are leads, not proof — confirm with `--dynamic` /
 Requires Rust (https://rustup.rs). `--verify` / `--dynamic` also need a
 local Chrome/Chromium (auto-detected, or pass `--chrome-path`).
 
+One command (installs the `xssferret` binary to `~/.cargo/bin`):
+
 ```bash
-git clone <your-repo>/xssferret
+cargo install --git https://github.com/r00tsunjid/xssferret
+xssferret --help
+```
+
+Or build from source:
+
+```bash
+git clone https://github.com/r00tsunjid/xssferret
 cd xssferret
 cargo build --release
 # binary: target/release/xssferret
