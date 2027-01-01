@@ -394,7 +394,7 @@ pub fn banner_theme(color: bool, th: Theme) -> String {
         paint(color, "2", "— Rust XSS scanner"),
     );
     s.push_str(&panel_line(color, &title, visible_width(title_plain)));
-    let sub_plain = "authorized testing only · reflected/DOM/stored/blind";
+    let sub_plain = "reflected / DOM / stored / blind";
     s.push_str(&panel_line(
         color,
         &paint(color, "2;35", sub_plain),
@@ -412,7 +412,6 @@ pub fn banner_theme(color: bool, th: Theme) -> String {
     s.push_str(&row("Author", AUTHOR, "1"));
     s.push_str(&row("GitHub", GITHUB, "4;36"));
     s.push_str(&row("Version", VERSION, "1;32"));
-    s.push_str(&row("Theme", th.name(), "1;35"));
     if color {
         s.push_str(&gradient_text(th, &bottom, 0, 1));
     } else {
@@ -463,7 +462,6 @@ mod tests {
             assert!(b.contains("\x1b[1;38;2;"), "{th:?} truecolor: {b:?}");
             assert!(b.contains("Sunjid Ahmed"));
             assert!(b.contains("https://github.com/r00tsunjid"));
-            assert!(b.contains(th.name()), "{b}");
             // per-char gradient: many distinct colors in the logo
             let colors: std::collections::BTreeSet<&str> =
                 b.split("\x1b[").filter(|p| p.contains("38;2;")).collect();
