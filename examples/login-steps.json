@@ -1,0 +1,18 @@
+[
+  {
+    "url": "https://example.com/login",
+    "username": "alice",
+    "password_env": "XF_PW",
+    "submit": true
+  },
+  {
+    "selector": "#tenant",
+    "value": "acme",
+    "submit": true,
+    "wait_ms": 500
+  },
+  {
+    "totp_env": "XF_TOTP",
+    "submit": true
+  }
+]
