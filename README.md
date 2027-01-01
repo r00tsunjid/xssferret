@@ -2,7 +2,7 @@
 
 [![Rust](https://img.shields.io/badge/Rust-stable-orange?logo=rust)](https://rustup.rs)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Version](https://img.shields.io/badge/version-0.10.0-green.svg)](Cargo.toml)
+[![Version](https://img.shields.io/badge/version-0.11.0-green.svg)](Cargo.toml)
 
 A fast, single-binary Rust XSS scanner that combines the best techniques
 from Dalfox, XSStrike, kxss/Gxss, Burp DOM Invader, XSS Hunter and
@@ -21,7 +21,7 @@ headless-browser confirmation in one CLI.
 │ reflected / DOM / stored / blind                          │
 │ Author  : Sunjid Ahmed                                    │
 │ GitHub  : https://github.com/r00tsunjid                   │
-│ Version : 0.10.0                                           │
+│ Version : 0.11.0                                           │
 ╰────────────────────────────────────────────────────────────╯
 ```
 
@@ -45,7 +45,7 @@ illegal. The author accepts no liability for misuse.
 | **Colorful CLI theme** — per-character **truecolor gradient** ASCII banner + boxed info panel (author/GitHub/version) on startup + `--help`, `--theme neon\|ocean\|sunset\|mono`, icon tags (`[✖ VULN]`, `[✔ OK]`, `[⚠ warn]`), gradient progress bar, boxed summary table; honors `NO_COLOR`, `TERM=dumb` and non-TTY pipes (stdout/JSON stay clean), `--color auto\|always\|never`, `--no-banner` | Dalfox / XSStrike CLI |
 | Reflection check + **per-char survival classification** (`raw` / `entity_encoded` / `url_encoded` / `stripped` / `transformed`, `--per-char`) | kxss / Gxss |
 | **Multi-context detection** — every context a value lands in (HTML, attribute ×3, script, comment, URL attr, CSS), priority-ordered | XSStrike |
-| Context-aware payload fuzzing across all contexts, confirmed only on verbatim unencoded reflection | XSStrike / Dalfox |
+| Context-aware payload fuzzing across all contexts, confirmed only on executable landing (see Accuracy rules) | XSStrike / Dalfox |
 | **Encoder-bypass rotation** (`--encoders`): raw → HTML-entity → URL → case-toggle → JS-unicode → double-URL → null-byte | Dalfox |
 | **Manual payload crafting** — `--payload` (repeatable), `--payload-file`, `--payload-template` with `{marker}`/`{callback}` placeholders on `scan`/`full`/`domain`, tried **before built-ins** (with encoder rotation when a WAF is detected); `payloads` command crafts variants via `--tag`/`--event`/`--attr`/`--js` and `--encode entity\|url\|double-url\|unicode\|case\|hex` | XSStrike / Dalfox custom payloads |
 | **WAF fingerprinting** (Cloudflare, Akamai, Sucuri, Imperva, AWS WAF, ModSecurity) | XSStrike |
@@ -61,10 +61,37 @@ illegal. The author accepts no liability for misuse.
 | **Blind XSS** — tokenised payloads, multi-context polyglot, DOM-snapshot capture, token→label persistence, built-in collector (`listen`) with **webhook notifications** (`--webhook`) and **tunnel helper** (`--tunnel auto\|cloudflared\|ngrok\|localtunnel` spawns an installed helper — auto tries each in that order, nothing is downloaded — and prints the public callback URL) and **OOB polling** (`--oob-poll interactsh` spawns an installed `interactsh-client` and prints its payload domain, or `--oob-poll https://…` polls a JSON/text interaction endpoint with dedupe; hits logged + webhook-notified) | XSS Hunter |
 | Text / JSON / **HTML reports with remediation notes**, URL-list + stdin pipeline, `--threads` concurrency | Dalfox |
 
-Accuracy rules: a finding is `reflected_unencoded` only when the exact
-payload comes back unencoded; reflection alone is `reflection_only`;
-static DOM hits are leads, not proof — confirm with `--dynamic` /
-`--verify` before reporting.
+Accuracy rules (v0.11): verbatim reflection alone is **not** XSS.
+A finding is `reflected_unencoded` / `stored_unencoded` only when a
+*new* occurrence (baseline-differential: static payload examples in
+the page are discounted) lands somewhere it can execute — the exact
+landing spot is re-classified (quoted-attribute / script-string /
+template / code state, `<textarea>`/`<title>`/`<xmp>`/comment/style
+inert elements) and the payload shape must break out of it — in an
+HTML document (JSON/text/XML reflections are `reflected_non_html`),
+not on a WAF/auth block page (`reflected_blocked`), and not inert
+(`reflected_inert`). Every finding carries a **confidence score**
+(0–100 + reasons; verified execution = 100, verified
+non-execution = 10 and not counted as `confirmed`), its
+**reflection encoding** (raw/entity/url/js-unicode/…) and
+**landing context**. Findings are **deduped** by
+host+path+param+status (`occurrences` counts folded duplicates,
+`--no-dedupe` disables). `domain` verifies findings in headless
+Chrome **by default** when Chrome is available (`--no-verify`
+disables); `scan`/`full` keep `--verify` opt-in. Blind payloads are
+injected even when the parameter does not reflect (stored/blind
+params), and stay low-confidence until a callback hit. Measured on
+the labeled local demo in `examples/accuracy_demo.py` (41 cases:
+reflected html/attr/script/comment/url/textarea/title/xmp/style,
+encoded/inert/non-HTML/blocked safe cases, DOM, stored, blind):
+v0.10.0 scored TP=15 FP=11 FN=1 TN=6 (precision 0.577,
+accuracy 0.636, 33 cases); v0.11.0 scores TP=22 FP=0 FN=0 TN=19
+(precision/recall/accuracy 1.000 on the 41-case demo, blind +
+dedupe checks pass, headless-verify agreement 29/30 with the one
+miss being the CSP-blocked case verification correctly rejects).
+It is our own labeled demo, so treat 1.000 as regression
+protection, not a real-world guarantee. Static DOM
+hits are still leads, not proof — confirm with `--dynamic`.
 
 ## Install
 
