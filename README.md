@@ -18,11 +18,10 @@ headless-browser confirmation in one CLI.
  /_/\_\|____/____/|_|   |_____|_| \_\_| \_\_____| |_|
 ╭────────────────────────────────────────────────────────────╮
 │ 🦀 xssferret — Rust XSS scanner                           │
-│ authorized testing only · reflected/DOM/stored/blind      │
+│ reflected / DOM / stored / blind                          │
 │ Author  : Sunjid Ahmed                                    │
 │ GitHub  : https://github.com/r00tsunjid                   │
 │ Version : 0.9.0                                           │
-│ Theme   : neon                                            │
 ╰────────────────────────────────────────────────────────────╯
 ```
 
