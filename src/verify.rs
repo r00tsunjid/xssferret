@@ -338,6 +338,71 @@ pub fn totp_now(secret: &str) -> Result<String, String> {
     totp_at(secret, now, 6)
 }
 
+
+/// Is `url` an SSO / IdP page relative to the login page? True when
+/// the host changed to a known IdP (Okta, Microsoft, Google, Auth0,
+/// OneLogin, Keycloak-ish paths, SAML/OIDC endpoints) or the URL
+/// itself carries SAML/OIDC/OAuth markers. Used to follow SSO
+/// redirects during login instead of giving up at the IdP.
+pub fn is_sso_url(url: &str, login_url: &str) -> bool {
+    let host_of = |u: &str| {
+        u.split("://").nth(1).unwrap_or(u)
+            .split(['/', ':', '?', '#']).next().unwrap_or("")
+            .to_ascii_lowercase()
+    };
+    let (host, login_host) = (host_of(url), host_of(login_url));
+    let lower = url.to_ascii_lowercase();
+    const IDP_HOSTS: &[&str] = &[
+        "okta.com", "oktapreview.com", "login.microsoftonline.com",
+        "login.live.com", "accounts.google.com", "auth0.com",
+        "onelogin.com", "pingidentity.com", "pingone.com",
+        "duosecurity.com", "jumpcloud.com", "authentik", "keycloak",
+        "idp.", "sso.", "auth.", "login.",
+    ];
+    if host != login_host && IDP_HOSTS.iter().any(|h| host.contains(h)) {
+        return true;
+    }
+    const MARKERS: &[&str] = &[
+        "saml", "sso", "oauth", "openid", "oidc", "/authorize",
+        "response_type=code", "client_id=", "redirect_uri=",
+        "auth/realms", "protocol/openid-connect", "adfs", "wsfed",
+    ];
+    host != login_host && MARKERS.iter().any(|m| lower.contains(m))
+}
+
+/// In-page WebSocket frame pacing script. CDP Fetch interception can
+/// pause the upgrade handshake, but frames after it are not Fetch
+/// requests, so `send()` is wrapped to queue frames at the configured
+/// rate (one frame per interval, order preserved per socket).
+pub fn ws_throttle_script(rate_per_sec: f64) -> String {
+    let interval_ms = if rate_per_sec > 0.0 && rate_per_sec.is_finite() {
+        (1000.0 / rate_per_sec).ceil() as u64
+    } else {
+        0
+    };
+    format!(r#"(() => {{
+  if (window.__xssferretWsThrottled || !window.WebSocket) return;
+  window.__xssferretWsThrottled = {interval_ms};
+  const INTERVAL = {interval_ms};
+  if (!INTERVAL) return;
+  const origSend = WebSocket.prototype.send;
+  WebSocket.prototype.send = function (data) {{
+    const ws = this;
+    ws.__xfQueue = ws.__xfQueue || [];
+    ws.__xfQueue.push(data);
+    if (ws.__xfDraining) return;
+    ws.__xfDraining = true;
+    const drain = () => {{
+      const next = ws.__xfQueue.shift();
+      if (next === undefined) {{ ws.__xfDraining = false; return; }}
+      try {{ origSend.call(ws, next); }} catch (e) {{}}
+      setTimeout(drain, INTERVAL);
+    }};
+    drain();
+  }};
+}})()"#)
+}
+
 pub struct Verifier {
     browser: Browser,
     handler: tokio::task::JoinHandle<()>,
@@ -446,20 +511,21 @@ impl Verifier {
             return;
         }
         tokio::time::sleep(Duration::from_millis(800)).await;
-        // JSON-escaped literals: credentials never break out of the JS
-        // string, and are never interpolated into log output.
-        let js = format!(
-            "({})({}, {})",
-            LOGIN_JS,
-            serde_json::to_string(&login.username).unwrap_or_else(|_| "\"\"".into()),
-            serde_json::to_string(&login.password).unwrap_or_else(|_| "\"\"".into()),
-        );
-        let filled = page.evaluate(js.as_str()).await
-            .ok().and_then(|r| r.into_value::<bool>().ok()).unwrap_or(false);
+        // SSO-aware login loop: the login page may redirect to a
+        // third-party IdP (Okta/Microsoft/Google/Auth0/Keycloak...)
+        // or show an SSO button that does. Follow up to 6 hops:
+        // click an SSO button when there is no password field, fill
+        // username+password wherever the form actually is (app or
+        // IdP), then keep following redirects back to the app.
+        // CAPTCHA / WebAuthn / push-MFA still cannot be solved; those
+        // pages simply end the loop unauthenticated with a warning.
+        let filled = self.sso_login_loop(
+            page, &login.url, &login.username, &login.password).await;
         if filled {
-            tokio::time::sleep(Duration::from_millis(1500)).await;
             if let Some(secret) = &login.totp_secret {
                 self.fill_totp(page, secret).await;
+                // MFA may itself redirect (IdP -> app); settle briefly
+                tokio::time::sleep(Duration::from_millis(1000)).await;
             }
             let here = page.evaluate("location.href").await
                 .ok().and_then(|r| r.into_value::<String>().ok())
@@ -467,8 +533,83 @@ impl Verifier {
             eprintln!("{} login submitted for user '{}' (now at {})",
                 crate::ui::e_tag("OK"), login.username, here);
         } else {
-            eprintln!("{} no login form fields found at {}; continuing without login",
+            eprintln!("{} no login form fields found at {} (SSO/CAPTCHA/WebAuthn may be in the way); continuing without login",
                 crate::ui::e_tag("warn"), login.url);
+        }
+    }
+
+
+    /// One SSO-aware login pass on the current page (already navigated
+    /// to the login URL). Returns true if credentials were submitted
+    /// at least once. Credentials are JSON-escaped into the page and
+    /// never logged; the IdP host is logged, never the secrets.
+    async fn sso_login_loop(&self, page: &chromiumoxide::Page,
+                            login_url: &str, username: &str, password: &str) -> bool {
+        let mut filled_any = false;
+        let mut sso_clicks = 0;
+        for _hop in 0..6 {
+            let state = page.evaluate(SSO_STATE_JS).await
+                .ok().and_then(|r| r.into_value::<serde_json::Value>().ok())
+                .unwrap_or(serde_json::Value::Null);
+            let href = state.get("href").and_then(|v| v.as_str()).unwrap_or("");
+            let has_password = state.get("hasPassword")
+                .and_then(|v| v.as_bool()).unwrap_or(false);
+            let sso_label = state.get("ssoLabel")
+                .and_then(|v| v.as_str()).unwrap_or("");
+            if is_sso_url(href, login_url) {
+                eprintln!("{} SSO redirect followed to IdP: {}",
+                    crate::ui::e_tag("*"), href);
+            }
+            if has_password && !username.is_empty() {
+                let js = format!("({})({}, {})", LOGIN_JS,
+                    serde_json::to_string(username).unwrap_or_else(|_| "\"\"".into()),
+                    serde_json::to_string(password).unwrap_or_else(|_| "\"\"".into()));
+                let filled = page.evaluate(js.as_str()).await
+                    .ok().and_then(|r| r.into_value::<bool>().ok()).unwrap_or(false);
+                if filled {
+                    filled_any = true;
+                    tokio::time::sleep(Duration::from_millis(1800)).await;
+                    continue; // redirect back / MFA / next hop
+                }
+            }
+            if !sso_label.is_empty() && sso_clicks < 3 {
+                // No password form here, but an SSO button/link:
+                // "Continue with SSO/Microsoft/Google", "Sign in with
+                // SAML", ... Click it and follow to the IdP.
+                eprintln!("{} clicking SSO entry point: {sso_label}",
+                    crate::ui::e_tag("*"));
+                let clicked = page.evaluate(SSO_CLICK_JS).await
+                    .ok().and_then(|r| r.into_value::<bool>().ok()).unwrap_or(false);
+                sso_clicks += 1;
+                if clicked {
+                    tokio::time::sleep(Duration::from_millis(1800)).await;
+                    continue;
+                }
+            }
+            break;
+        }
+        filled_any
+    }
+
+    /// After a login step, follow SSO/IdP redirects: if we land on an
+    /// IdP password page and this step carried credentials, fill them
+    /// there too; otherwise just let the redirect chain settle.
+    async fn follow_sso_after_step(&self, page: &chromiumoxide::Page,
+                                   step: &LoginStep) {
+        let href = page.evaluate("location.href").await
+            .ok().and_then(|r| r.into_value::<String>().ok())
+            .unwrap_or_default();
+        let login_url = step.url.as_deref().unwrap_or("");
+        if is_sso_url(&href, login_url) {
+            eprintln!("{} login step redirected to SSO IdP: {href}",
+                crate::ui::e_tag("*"));
+            if let (Some(user), Some(pass)) = (&step.username, &step.password) {
+                self.sso_login_loop(page, login_url, user, pass).await;
+            } else {
+                // no credentials for the IdP in this step: wait for
+                // the chain to settle back (or time out quietly)
+                tokio::time::sleep(Duration::from_millis(1500)).await;
+            }
         }
     }
 
@@ -562,6 +703,7 @@ impl Verifier {
             if step.wait_ms > 0 {
                 tokio::time::sleep(Duration::from_millis(step.wait_ms)).await;
             }
+            self.follow_sso_after_step(page, step).await;
             eprintln!("{} login step {}/{} done", crate::ui::e_tag("OK"),
                 i + 1, steps.len());
         }
@@ -583,6 +725,11 @@ impl Verifier {
         &self, page: &chromiumoxide::Page,
     ) -> Option<tokio::task::JoinHandle<()>> {
         let limiter = self.rate_limiter.clone()?;
+        // WebSocket frames are not Fetch requests: pace send() in-page
+        // at the same rate (handshake itself is Fetch-paused below).
+        let ws_script = ws_throttle_script(limiter.rate());
+        let _ = page.evaluate_on_new_document(ws_script.as_str()).await;
+        let _ = page.evaluate(ws_script.as_str()).await;
         let mut stream = match page.event_listener::<EventRequestPaused>().await {
             Ok(s) => s,
             Err(_) => {
@@ -1061,6 +1208,28 @@ mod tests {
     }
 
     #[test]
+    fn sso_url_detection() {
+        let login = "https://app.example.com/login";
+        assert!(is_sso_url("https://company.okta.com/app/login", login));
+        assert!(is_sso_url("https://login.microsoftonline.com/common/oauth2/authorize?client_id=x", login));
+        assert!(is_sso_url("https://accounts.google.com/o/oauth2/v2/auth", login));
+        assert!(is_sso_url("https://idp.example.com/auth/realms/main/protocol/openid-connect/auth", login));
+        assert!(is_sso_url("https://sso.example.com/saml/login", login));
+        // same host / plain app pages are not SSO
+        assert!(!is_sso_url("https://app.example.com/dashboard", login));
+        assert!(!is_sso_url("https://app.example.com/login?next=/home", login));
+        assert!(!is_sso_url("https://example.com/about", login));
+    }
+
+    #[test]
+    fn ws_throttle_script_pacing() {
+        let s = ws_throttle_script(5.0);
+        assert!(s.contains("INTERVAL = 200"), "{s}");
+        assert!(s.contains("WebSocket.prototype.send"));
+        assert!(ws_throttle_script(0.0).contains("INTERVAL = 0"));
+    }
+
+    #[test]
     fn explicit_missing_chrome_is_none() {
         assert!(find_chrome(Some("/definitely/not/a/browser")).is_none());
     }
@@ -1298,6 +1467,43 @@ const SUBMIT_JS: &str = r#"(() => {
   if (form) {
     if (form.requestSubmit) form.requestSubmit(); else form.submit();
     return true;
+  }
+  return false;
+})()"#;
+
+
+/// SSO page state: current URL, password field present?, and the
+/// label of an SSO entry-point button/link if one exists.
+const SSO_STATE_JS: &str = r#"(() => {
+  const ssoRe = /sso|single sign|sign in with|continue with|log in with|saml|openid|oidc|okta|microsoft|google|auth0|onelogin|keycloak/i;
+  let ssoLabel = '';
+  const els = document.querySelectorAll('a, button, [role="button"], input[type="submit"], input[type="button"]');
+  for (const el of els) {
+    const label = (el.innerText || el.value || el.getAttribute('aria-label') || '').trim();
+    const href = el.getAttribute && (el.getAttribute('href') || '');
+    if (ssoRe.test(label) || /saml|sso|oauth|openid|oidc|authorize/i.test(href)) {
+      ssoLabel = label || href;
+      break;
+    }
+  }
+  return {
+    href: location.href,
+    hasPassword: !!document.querySelector('input[type="password"]'),
+    ssoLabel,
+  };
+})()"#;
+
+/// Click the SSO entry point found by SSO_STATE_JS.
+const SSO_CLICK_JS: &str = r#"(() => {
+  const ssoRe = /sso|single sign|sign in with|continue with|log in with|saml|openid|oidc|okta|microsoft|google|auth0|onelogin|keycloak/i;
+  const els = document.querySelectorAll('a, button, [role="button"], input[type="submit"], input[type="button"]');
+  for (const el of els) {
+    const label = (el.innerText || el.value || el.getAttribute('aria-label') || '').trim();
+    const href = el.getAttribute && (el.getAttribute('href') || '');
+    if (ssoRe.test(label) || /saml|sso|oauth|openid|oidc|authorize/i.test(href)) {
+      el.click();
+      return true;
+    }
   }
   return false;
 })()"#;

@@ -356,6 +356,17 @@ pub async fn filter_live_urls(
     urls: Vec<String>,
     limit: usize,
 ) -> (Vec<String>, usize) {
+    filter_live_urls_concurrent(fetcher, urls, limit, 20).await
+}
+
+/// Like `filter_live_urls` with explicit bounded concurrency.
+/// `limit == usize::MAX` checks every URL (the domain default).
+pub async fn filter_live_urls_concurrent(
+    fetcher: &crate::crawler::Fetcher<'_>,
+    urls: Vec<String>,
+    limit: usize,
+    concurrency: usize,
+) -> (Vec<String>, usize) {
     if limit == 0 || urls.is_empty() {
         return (urls, 0);
     }
@@ -371,7 +382,7 @@ pub async fn filter_live_urls(
     // bounded concurrency so --wayback-check-all (thousands of URLs)
     // does not spawn thousands of simultaneous connections; the
     // rate limiter still gates every request on top of this
-    let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(20));
+    let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(concurrency.max(1)));
     let mut set = tokio::task::JoinSet::new();
     for (i, u) in check.iter().enumerate() {
         let client = fetcher.client.clone();

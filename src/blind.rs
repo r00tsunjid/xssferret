@@ -180,18 +180,224 @@ pub fn spawn_tunnel(kind: &str, port: u16) -> Option<tokio::process::Child> {
     None
 }
 
+
+/// Extract an interact.sh / oast payload domain from a line of
+/// `interactsh-client` output, e.g. `c123.oast.site`.
+pub fn oob_payload_domain(line: &str) -> Option<String> {
+    for token in line.split(|c: char| c.is_whitespace() || c == '"' || c == '\'' || c == '[' || c == ']') {
+        let token = token.trim_matches(|c| c == ',' || c == ';' || c == ':')
+            .trim_start_matches("https://").trim_start_matches("http://")
+            .trim_end_matches('/');
+        let lower = token.to_ascii_lowercase();
+        if (lower.contains(".oast.") || lower.ends_with(".interact.sh")
+            || lower.contains(".interact.sh"))
+            && lower.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-')
+            && lower.contains('.')
+        {
+            return Some(lower);
+        }
+    }
+    None
+}
+
+/// Does a line look like an interactsh interaction record (JSON with
+/// protocol / unique-id / raw-request fields)?
+pub fn is_oob_interaction_line(line: &str) -> bool {
+    let l = line.to_ascii_lowercase();
+    (l.contains("\"protocol\"") || l.contains("protocol:")
+        || l.contains("\"unique-id\"") || l.contains("unique id")
+        || l.contains("\"raw-request\"") || l.contains("interaction"))
+        && (l.contains("http") || l.contains("dns") || l.contains("smtp")
+            || l.contains("ldap") || l.contains("interaction"))
+}
+
+/// Split an OOB poll response body into individual entries: JSON
+/// array elements, JSON-lines, or plain lines. Each entry is a
+/// stable string used for dedupe across polls.
+pub fn oob_entries(body: &str) -> Vec<String> {
+    let trimmed = body.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    if let Ok(v) = serde_json::from_str::<serde_json::Value>(trimmed) {
+        match &v {
+            serde_json::Value::Array(items) => {
+                return items.iter().map(|i| i.to_string()).collect();
+            }
+            serde_json::Value::Object(map) => {
+                for key in ["data", "interactions", "hits", "results", "items"] {
+                    if let Some(serde_json::Value::Array(items)) = map.get(key) {
+                        return items.iter().map(|i| i.to_string()).collect();
+                    }
+                }
+                return vec![v.to_string()];
+            }
+            _ => return vec![v.to_string()],
+        }
+    }
+    trimmed.lines().map(|l| l.trim().to_string())
+        .filter(|l| !l.is_empty()).collect()
+}
+
+fn record_oob_hit(entry: &str, source: &str) -> serde_json::Value {
+    let label = lookup_label(entry);
+    let hit = serde_json::json!({
+        "time_unix": std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0),
+        "path": format!("oob:{source}"),
+        "matched_label": label,
+        "body": entry.chars().take(5000).collect::<String>(),
+        "source": source,
+    });
+    println!("{} OOB interaction via {source}{}: {}",
+        ui::tag("HIT"),
+        label.as_ref().map(|l| format!(" (label: {l})")).unwrap_or_default(),
+        entry.chars().take(200).collect::<String>());
+    use std::io::Write;
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(HITS_LOG) {
+        let _ = writeln!(f, "{hit}");
+    }
+    hit
+}
+
+/// `--oob-poll` helper. Two modes:
+///   * `interactsh` (or `interact.sh`): spawn the official
+///     `interactsh-client` binary if installed (nothing is
+///     downloaded -- the interact.sh protocol needs RSA/AES client
+///     crypto, so we drive the real client instead of reimplementing
+///     it), print its payload domain for use as `--blind` callback,
+///     and log/webhook every interaction it reports.
+///   * an `https://...` URL: poll that endpoint every `interval`
+///     seconds (JSON array / {data:[...]} / JSON-lines / text),
+///     dedupe entries across polls, log + webhook new ones. Works
+///     with self-hosted OOB servers / webhook inboxes that expose a
+///     poll endpoint. Optional bearer token from a named env var.
+pub async fn oob_poll(target: &str, interval_secs: u64,
+                      token_env: Option<&str>, webhook: Option<String>) {
+    let client = reqwest::Client::new();
+    if target == "interactsh" || target == "interact.sh" {
+        spawn_interactsh_client(webhook).await;
+        return;
+    }
+    let token = token_env.and_then(|name| match std::env::var(name) {
+        Ok(v) if !v.is_empty() => Some(v),
+        _ => {
+            eprintln!("{} --oob-token-env {name}: env var not set/empty; polling without auth",
+                ui::e_tag("warn"));
+            None
+        }
+    });
+    println!("{} OOB polling {} every {}s (new entries -> {HITS_LOG})",
+        ui::tag("*"), target, interval_secs.max(1));
+    let mut seen: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    loop {
+        let mut req = client.get(target)
+            .timeout(std::time::Duration::from_secs(20));
+        if let Some(tok) = &token {
+            req = req.header("Authorization", format!("Bearer {tok}"));
+        }
+        match req.send().await {
+            Ok(resp) if resp.status().is_success() => {
+                let body = resp.text().await.unwrap_or_default();
+                for entry in oob_entries(&body) {
+                    if seen.insert(entry.clone()) {
+                        let hit = record_oob_hit(&entry, "oob-poll");
+                        if let Some(w) = &webhook {
+                            notify_webhook(&client, w, &hit).await;
+                        }
+                    }
+                }
+            }
+            Ok(resp) => eprintln!("{} OOB poll {} returned {}",
+                ui::e_tag("warn"), target, resp.status()),
+            Err(e) => eprintln!("{} OOB poll failed: {e}", ui::e_tag("warn")),
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(interval_secs.max(1))).await;
+    }
+}
+
+async fn spawn_interactsh_client(webhook: Option<String>) {
+    let Some(bin) = find_binary("interactsh-client") else {
+        eprintln!("{} --oob-poll interactsh: 'interactsh-client' not found on PATH.",
+            ui::e_tag("warn"));
+        eprintln!("  install: go install -v github.com/projectdiscovery/interactsh/cmd/interactsh-client@latest");
+        eprintln!("  (or download from https://github.com/projectdiscovery/interactsh/releases)");
+        eprintln!("  then re-run; or poll an HTTP OOB endpoint instead: --oob-poll https://your-oob-server/poll");
+        eprintln!("  collector keeps running locally meanwhile");
+        // keep the task alive so listen() does not treat this as done
+        std::future::pending::<()>().await;
+        return;
+    };
+    println!("{} starting interactsh-client: {}", ui::tag("*"), bin.display());
+    let mut child = match tokio::process::Command::new(&bin)
+        .args(["-json", "-v"])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+    {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("{} could not start interactsh-client: {e}", ui::e_tag("warn"));
+            std::future::pending::<()>().await;
+            return;
+        }
+    };
+    let client = reqwest::Client::new();
+    let mut streams: Vec<Box<dyn tokio::io::AsyncRead + Unpin + Send>> = Vec::new();
+    if let Some(s) = child.stdout.take() { streams.push(Box::new(s)); }
+    if let Some(s) = child.stderr.take() { streams.push(Box::new(s)); }
+    let mut handles = Vec::new();
+    for stream in streams {
+        let (client, webhook) = (client.clone(), webhook.clone());
+        handles.push(tokio::spawn(async move {
+            use tokio::io::AsyncBufReadExt;
+            let mut lines = tokio::io::BufReader::new(stream).lines();
+            let mut announced = false;
+            while let Ok(Some(line)) = lines.next_line().await {
+                if !announced {
+                    if let Some(domain) = oob_payload_domain(&line) {
+                        println!("{} interact.sh payload domain: {}",
+                            ui::tag("+"), ui::cyan(&domain));
+                        println!("{} use as blind callback: xssferret blind --callback https://{domain} --label <field>",
+                            ui::tag("+"));
+                        announced = true;
+                        continue;
+                    }
+                }
+                if is_oob_interaction_line(&line) {
+                    let hit = record_oob_hit(&line, "interactsh");
+                    if let Some(w) = &webhook {
+                        notify_webhook(&client, w, &hit).await;
+                    }
+                }
+            }
+        }));
+    }
+    let _ = child.wait().await;
+    for h in handles { h.abort(); }
+}
+
 /// Minimal HTTP collector: logs GET/POST hits (with token->label lookup)
 /// to blind_xss_hits.jsonl, optionally POSTs each hit to `--webhook`,
 /// and replies with a JS no-op. No built-in tunnel: expose it yourself,
 /// e.g. `cloudflared tunnel --url http://localhost:8000` or ngrok, and
 /// use that public URL as the blind callback.
-pub async fn listen(host: &str, port: u16, webhook: Option<String>, tunnel: Option<String>) -> Result<()> {
+pub async fn listen(host: &str, port: u16, webhook: Option<String>, tunnel: Option<String>,
+                    oob_poll_target: Option<String>, oob_interval: u64,
+                    oob_token_env: Option<String>) -> Result<()> {
     let listener = tokio::net::TcpListener::bind((host, port)).await?;
     let client = reqwest::Client::new();
     println!("{} Blind XSS collector listening on {} (hits -> {HITS_LOG}, tokens -> {TOKENS_DB})", ui::tag("*"), ui::bold(&format!("{host}:{port}")));
     if let Some(w) = &webhook { println!("{} webhook notifications -> {w}", ui::tag("*")); }
     // keep the tunnel child alive for the collector's lifetime
     let _tunnel_child = tunnel.as_deref().and_then(|kind| spawn_tunnel(kind, port));
+    if let Some(target) = oob_poll_target {
+        let webhook = webhook.clone();
+        tokio::spawn(async move {
+            oob_poll(&target, oob_interval, oob_token_env.as_deref(), webhook).await;
+        });
+    }
     println!("{} Ctrl+C to stop", ui::dim("[*]"));
     loop {
         let (mut sock, addr) = listener.accept().await?;
@@ -248,6 +454,18 @@ mod tests {
         assert_eq!(
             tunnel_url_from_line("your url is: https://tame-pandas-jump.loca.lt").as_deref(),
             Some("https://tame-pandas-jump.loca.lt"));
+        // oob helpers
+        assert_eq!(oob_payload_domain("[INF] Listing 1 payload for OOB Testing").as_deref(), None);
+        assert_eq!(oob_payload_domain("c8f3k2.oast.site").as_deref(), Some("c8f3k2.oast.site"));
+        assert_eq!(oob_payload_domain("https://abc123.interact.sh/").as_deref(),
+            Some("abc123.interact.sh"));
+        assert!(is_oob_interaction_line(
+            r#"{"protocol":"http","unique-id":"c8f3","raw-request":"GET / HTTP/1.1"}"#));
+        assert!(!is_oob_interaction_line("[INF] Listing payloads"));
+        assert_eq!(oob_entries(r#"[{"a":1},{"b":2}]"#).len(), 2);
+        assert_eq!(oob_entries(r#"{"data":[{"a":1}]}"#).len(), 1);
+        assert_eq!(oob_entries("line1\nline2\n").len(), 2);
+        assert!(oob_entries("").is_empty());
         // auto preference order: cloudflared, ngrok, localtunnel
         let kinds: Vec<&str> = tunnel_candidates(8000).iter().map(|c| c.0).collect();
         assert_eq!(kinds, vec!["cloudflared", "ngrok", "localtunnel"]);

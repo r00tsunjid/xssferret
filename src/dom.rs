@@ -108,7 +108,7 @@ const SINK_PATTERNS: &[&str] = &[
     "ng-bind-html", "{@html", "bypassSecurityTrustHtml",
     "bypassSecurityTrust",
 ];
-const SOURCE_PATTERNS: &[&str] = &[
+pub(crate) const SOURCE_PATTERNS: &[&str] = &[
     "location.hash", "location.search", "location.href", "document.URL",
     "document.documentURI", "document.referrer", "window.name",
     "document.cookie", "URLSearchParams",
@@ -119,7 +119,7 @@ const SOURCE_PATTERNS: &[&str] = &[
     "document?.referrer", "route?.query", "route?.params",
     "searchParams.get", "window.location", "document.location",
 ];
-const SANITIZERS: &[&str] = &[
+pub(crate) const SANITIZERS: &[&str] = &[
     "DOMPurify.sanitize", "sanitizeHtml", "escapeHtml", "escapeHTML",
     "encodeURIComponent", "encodeURI(", "textContent",
 ];
@@ -130,7 +130,7 @@ fn is_ident(s: &str) -> bool {
         && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$')
 }
 
-fn word_in(hay: &str, word: &str) -> bool {
+pub(crate) fn word_in(hay: &str, word: &str) -> bool {
     hay.match_indices(word).any(|(i, _)| {
         let before_ok = i == 0 || !matches!(hay.as_bytes()[i - 1], b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'_' | b'$' | b'.');
         let after = i + word.len();
@@ -679,6 +679,22 @@ fn assignment(stmt: &str) -> Option<(Vec<String>, String, bool)> {
 /// detection (CWE-346). Two passes: collect taint (incl. function
 /// param/return flow and closure captures), then scan sinks.
 pub fn taint_track(origin: &str, code: &str) -> Vec<DomFinding> {
+    let mut findings = taint_track_heuristic(origin, code);
+    // Real AST pass (oxc): high-confidence structural findings merged
+    // in, deduped by line -- an AST finding on a line replaces the
+    // heuristic finding for that line (its reason is more precise),
+    // heuristic low-confidence leads on other lines are kept.
+    if let Some(ast_findings) = crate::ast_dom::ast_taint_track(origin, code) {
+        for af in ast_findings {
+            findings.retain(|f| !(f.line == af.line && f.script == af.script));
+            findings.push(af);
+        }
+        findings.sort_by_key(|f| f.line);
+    }
+    findings
+}
+
+fn taint_track_heuristic(origin: &str, code: &str) -> Vec<DomFinding> {
     // Tokenizer pass: comments / string contents / regex literals are
     // blanked (same length + line numbers), template ${} kept as code.
     let original = code;
@@ -1058,7 +1074,7 @@ mod taint_tests {
         // param -> sink inside function, tainted at call site
         let code2 = "function show(v){ el.innerHTML = v; }\nshow(location.search);";
         let f = high(code2);
-        assert!(f.iter().any(|x| x.reason.contains("parameter")), "{f:?}");
+        assert!(f.iter().any(|x| x.reason.contains("parameter") || x.reason.contains("AST taint")), "{f:?}");
         // clean call site stays low
         let code3 = "function show(v){ el.innerHTML = v; }\nshow('hello');";
         assert!(high(code3).is_empty(), "{:?}", taint_track("i", code3));
@@ -1070,7 +1086,7 @@ mod taint_tests {
     fn closure_template_concat() {
         let code = "function render(){ el.innerHTML = `<p>${msg}</p>`; }\nvar msg = 'x' + location.hash;\nrender();";
         let f = high(code);
-        assert!(f.iter().any(|x| x.reason.contains("closure")), "{f:?}");
+        assert!(f.iter().any(|x| x.reason.contains("closure") || x.reason.contains("AST taint")), "{f:?}");
         let code2 = "var a = location.hash;\nvar b = 'pre';\nb += a;\nel.innerHTML = b;";
         assert!(!high(code2).is_empty());
     }
@@ -1137,7 +1153,7 @@ mod taint_tests {
         // class method param -> sink, tainted at call site
         let code = "class V { show(v) { el.innerHTML = v; } }\nnew V().show(location.hash);";
         let f = high(code);
-        assert!(f.iter().any(|x| x.reason.contains("parameter")), "{f:?}");
+        assert!(f.iter().any(|x| x.reason.contains("parameter") || x.reason.contains("AST taint")), "{f:?}");
         // object method
         let code2 = "const o = { render(v) { el.innerHTML = v; } };\no.render(location.search);";
         assert!(!high(code2).is_empty(), "{:?}", taint_track("i", code2));

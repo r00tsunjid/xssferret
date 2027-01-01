@@ -5,6 +5,7 @@
 //!
 //! Authorized testing only. See README.
 
+mod ast_dom;
 mod blind;
 mod domain;
 mod context;
@@ -153,6 +154,15 @@ enum Cmd {
         /// auto | cloudflared | ngrok | localtunnel (auto tries each
         /// installed helper in that order; nothing is downloaded)
         #[arg(long)] tunnel: Option<String>,
+        /// Also poll an out-of-band interaction source and log/webhook
+        /// hits: `interactsh` (spawn installed interactsh-client,
+        /// print its payload domain) or an https:// poll endpoint
+        /// returning JSON/text entries (deduped across polls)
+        #[arg(long = "oob-poll")] oob_poll: Option<String>,
+        /// Seconds between --oob-poll HTTP polls
+        #[arg(long = "oob-interval", default_value_t = 15)] oob_interval: u64,
+        /// Env var holding a bearer token for the --oob-poll endpoint
+        #[arg(long = "oob-token-env")] oob_token_env: Option<String>,
     },
     /// One domain in, everything tested: deep crawl + robots/sitemap +
     /// JS mining + common paths + Wayback CDX + parameter discovery,
@@ -370,10 +380,14 @@ struct DomainArgs {
     #[arg(long)] allow_cross_origin_scripts: bool,
     /// Skip the live pre-check that drops dead Wayback URLs
     #[arg(long)] no_wayback_check: bool,
-    /// Max archived URLs to live-check (param'd first; rest kept unchecked)
-    #[arg(long, default_value_t = 1000)] wayback_check_limit: usize,
-    /// Live-check ALL archived URLs, however many (overrides the limit)
+    /// Max archived URLs to live-check (param'd first; rest kept
+    /// unchecked). Default 0 = check ALL archived URLs.
+    #[arg(long, default_value_t = 0)] wayback_check_limit: usize,
+    /// Live-check ALL archived URLs, however many (the default;
+    /// overrides --wayback-check-limit)
     #[arg(long)] wayback_check_all: bool,
+    /// Concurrent live-check requests for Wayback URLs
+    #[arg(long, default_value_t = 20)] wayback_check_concurrency: usize,
     /// Per-char survival classification on every finding (slower)
     #[arg(long)] per_char: bool,
     /// Encoder-bypass rotation when raw payloads are filtered
@@ -904,9 +918,11 @@ async fn scan_url(client: &reqwest::Client, raw: &str, args: &ScanArgs) -> UrlRe
         }
     }
     if args.stored {
-        for param in &params {
-            rep.findings.extend(stored_check(client, &base, param, args).await);
-        }
+        // Batch markers: inject every param first (unique marker
+        // each), then fetch each check page ONCE and match all
+        // markers -- all-pages mode costs pages+params requests,
+        // not pages x params.
+        rep.findings.extend(stored_check_batch(client, &base, &params, args).await);
     }
     if args.scan_headers {
         for h in ["User-Agent", "Referer", "X-Forwarded-For"] {
@@ -921,25 +937,24 @@ async fn scan_url(client: &reqwest::Client, raw: &str, args: &ScanArgs) -> UrlRe
     rep
 }
 
-/// Stored-XSS second-order check: inject a unique marker + payload
-/// (alert argument = the verification marker, so --verify can confirm
-/// execution on the listing page), then re-fetch the same URL and any
-/// --stored-url pages. Payload verbatim = stored_unencoded; marker only
-/// (payload encoded/stripped) = stored_marker_only.
-async fn stored_check(
-    client: &reqwest::Client, base: &Url, param: &str, args: &ScanArgs,
-) -> Vec<Finding> {
-    let marker = format!("xssferretstored{}", payloads::random_marker(8));
-    let payload = format!("{marker}<svg onload=alert('{}')>", verify::VERIFY_MARKER);
-    if send_value(client, base, param, &payload, args).await.is_err() {
-        return Vec::new();
-    }
-    if args.stored_wait > 0 {
-        tokio::time::sleep(Duration::from_secs(args.stored_wait)).await;
-    }
+/// One stored-XSS probe: a unique marker + payload per parameter, so
+/// many parameters can be injected first and matched against each
+/// check page in a single fetch (batch markers).
+struct StoredProbe {
+    param: String,
+    marker: String,
+    payload: String,
+}
+
+/// Pages to re-fetch for --stored: same URL + --stored-url pages +
+/// --stored-host root/listing paths (+ auto-discovered/all pages,
+/// which arrive via args.stored_urls).
+fn stored_check_url_list(base: &Url, args: &ScanArgs) -> Vec<Url> {
     let mut check_urls: Vec<Url> = vec![base.clone()];
     for u in &args.stored_urls {
-        if let Ok(u) = Url::parse(u) { check_urls.push(u); }
+        if let Ok(u) = Url::parse(u) {
+            if !check_urls.contains(&u) { check_urls.push(u); }
+        }
     }
     // --stored-host: payload may render on a separate admin host.
     // Check its root + the usual listing/admin paths there.
@@ -954,24 +969,29 @@ async fn stored_check(
             }
         }
     }
+    check_urls
+}
+
+/// Match every probe marker against one fetched check page.
+fn stored_match_page(base: &Url, check: &Url, body: &str,
+                     probes: &[StoredProbe]) -> Vec<Finding> {
     let mut out = Vec::new();
-    for check in check_urls {
-        let Ok(r) = fetch(client, &check, args).await else { continue };
-        let (status, snippet) = if r.body.contains(&payload) {
-            ("stored_unencoded", snippet_around(&r.body, &marker))
-        } else if r.body.contains(&marker) {
-            ("stored_marker_only", snippet_around(&r.body, &marker))
+    for probe in probes {
+        let (status, snippet) = if body.contains(&probe.payload) {
+            ("stored_unencoded", snippet_around(body, &probe.marker))
+        } else if body.contains(&probe.marker) {
+            ("stored_marker_only", snippet_around(body, &probe.marker))
         } else {
             continue;
         };
-        let contexts: Vec<String> = context::analyze(&r.body, &marker)
+        let contexts: Vec<String> = context::analyze(body, &probe.marker)
             .iter().map(|x| x.context.to_string()).collect();
         out.push(Finding {
             url: base.to_string(),
-            parameter: param.to_string(),
+            parameter: probe.param.clone(),
             context: contexts.first().cloned().unwrap_or_else(|| "html".into()),
             surviving_chars: String::new(),
-            payload: Some(payload.clone()),
+            payload: Some(probe.payload.clone()),
             status: status.into(),
             snippet,
             payload_url: Some(check.to_string()),
@@ -983,6 +1003,61 @@ async fn stored_check(
             char_status: BTreeMap::new(),
             likely_exploitable: status == "stored_unencoded",
         });
+    }
+    out
+}
+
+/// Stored-XSS second-order check, batched: inject a unique
+/// marker+payload per parameter (alert argument = the verification
+/// marker, so --verify can confirm execution on the listing page),
+/// wait once, then fetch each check page ONCE (bounded concurrency)
+/// and match all markers. Cost is params + pages requests, not
+/// params x pages -- this is what makes --stored-all-pages cheap.
+/// Payload verbatim = stored_unencoded; marker only (payload
+/// encoded/stripped) = stored_marker_only.
+async fn stored_check_batch(
+    client: &reqwest::Client, base: &Url, params: &[String], args: &ScanArgs,
+) -> Vec<Finding> {
+    let mut probes: Vec<StoredProbe> = Vec::new();
+    for param in params {
+        let marker = format!("xssferretstored{}", payloads::random_marker(8));
+        let payload = format!("{marker}<svg onload=alert('{}')>", verify::VERIFY_MARKER);
+        if send_value(client, base, param, &payload, args).await.is_ok() {
+            probes.push(StoredProbe { param: param.clone(), marker, payload });
+        }
+    }
+    if probes.is_empty() {
+        return Vec::new();
+    }
+    if args.stored_wait > 0 {
+        tokio::time::sleep(Duration::from_secs(args.stored_wait)).await;
+    }
+    let check_urls = stored_check_url_list(base, args);
+    eprintln!("{} stored batch: {} param marker(s) x {} check page(s) ({} fetches, not {})",
+        ui::e_tag("stored"), probes.len(), check_urls.len(),
+        check_urls.len(), probes.len() * check_urls.len());
+    // Fetch check pages concurrently (bounded), order preserved.
+    let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(
+        args.threads.max(1).min(16).max(4)));
+    let mut set = tokio::task::JoinSet::new();
+    for (i, check) in check_urls.iter().enumerate() {
+        let (client, args, sem, check) =
+            (client.clone(), args.clone(), sem.clone(), check.clone());
+        set.spawn(async move {
+            let _permit = sem.acquire_owned().await.ok();
+            let body = fetch(&client, &check, &args).await
+                .map(|r| r.body).unwrap_or_default();
+            (i, check, body)
+        });
+    }
+    let mut pages: Vec<(usize, Url, String)> = Vec::new();
+    while let Some(j) = set.join_next().await {
+        if let Ok(x) = j { pages.push(x); }
+    }
+    pages.sort_by_key(|(i, _, _)| *i);
+    let mut out = Vec::new();
+    for (_, check, body) in &pages {
+        out.extend(stored_match_page(base, check, body, &probes));
     }
     out
 }
@@ -1485,7 +1560,10 @@ async fn run_domain(args: DomainArgs) -> Result<()> {
         eprintln!("    {} {} archived URL(s)", ui::e_tag("OK"), wb.len());
         // Drop dead archive URLs (404/410/unreachable) before they
         // waste crawl budget; param'd URLs are checked first.
-        let check_limit = if args.wayback_check_all {
+        // Default: live-check ALL archived URLs (bounded concurrency
+        // + rate limiter keep it polite). --wayback-check-limit N
+        // caps it; --no-wayback-check skips it entirely.
+        let check_limit = if args.wayback_check_all || args.wayback_check_limit == 0 {
             usize::MAX
         } else {
             args.wayback_check_limit
@@ -1493,15 +1571,16 @@ async fn run_domain(args: DomainArgs) -> Result<()> {
         let wb = if args.no_wayback_check || wb.is_empty() {
             wb
         } else {
-            let (kept, dead) = domain::filter_live_urls(
-                &fetcher, wb, check_limit).await;
+            let (kept, dead) = domain::filter_live_urls_concurrent(
+                &fetcher, wb, check_limit,
+                args.wayback_check_concurrency.max(1)).await;
             drep.wayback_dead_filtered = dead;
             if dead > 0 {
                 eprintln!("    {} {dead} dead archived URL(s) filtered by live pre-check",
                     ui::e_tag("warn"));
                 drep.notes.push(format!(
                     "wayback live pre-check dropped {dead} dead URL(s) ({})",
-                    if args.wayback_check_all {
+                    if check_limit == usize::MAX {
                         "all archived URLs checked".to_string()
                     } else {
                         format!("checked up to {}", args.wayback_check_limit)
@@ -1824,7 +1903,8 @@ async fn main() -> Result<()> {
             println!("{} also try placing payloads in headers: {:?}", ui::tag("+"), set.also_try_in_headers);
             Ok(())
         }
-        Cmd::Listen { host, port, webhook, tunnel } => blind::listen(&host, port, webhook, tunnel).await,
+        Cmd::Listen { host, port, webhook, tunnel, oob_poll, oob_interval, oob_token_env } =>
+            blind::listen(&host, port, webhook, tunnel, oob_poll, oob_interval, oob_token_env).await,
         Cmd::Domain(args) => run_domain(args).await,
         Cmd::Full { url, max_pages, max_scan_targets, mut scan } => {
             scan.login_config = resolve_login(
@@ -2016,6 +2096,25 @@ mod urls_out_tests {
             "https://x.test/a?id=2",
             "https://x.test/b",
         ]);
+    }
+
+    #[test]
+    fn stored_batch_matcher_matches_all_markers_one_page() {
+        let base = Url::parse("https://x.test/comment?msg=hi&name=x").unwrap();
+        let check = Url::parse("https://x.test/comments").unwrap();
+        let probes = vec![
+            StoredProbe { param: "msg".into(), marker: "MARK1".into(),
+                payload: "MARK1<svg onload=alert('x')>".into() },
+            StoredProbe { param: "name".into(), marker: "MARK2".into(),
+                payload: "MARK2<svg onload=alert('x')>".into() },
+            StoredProbe { param: "absent".into(), marker: "MARK3".into(),
+                payload: "MARK3<svg>".into() },
+        ];
+        let body = "<div>MARK1<svg onload=alert('x')></div><div>MARK2&lt;svg&gt;</div>";
+        let f = stored_match_page(&base, &check, body, &probes);
+        assert_eq!(f.len(), 2);
+        assert_eq!(f[0].status, "stored_unencoded");
+        assert_eq!(f[1].status, "stored_marker_only");
     }
 
     #[test]

@@ -47,6 +47,9 @@ impl RateLimiter {
         }
     }
 
+    /// Configured tokens/second (for WebSocket frame pacing in-page).
+    pub fn rate(&self) -> f64 { self.rate }
+
     /// How many requests have been counted/throttled so far.
     #[allow(dead_code)]
     pub fn counted(&self) -> u64 {
