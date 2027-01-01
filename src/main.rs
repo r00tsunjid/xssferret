@@ -55,6 +55,12 @@ enum Cmd {
         #[arg(long, default_value_t = 0.0)] rate_limit: f64,
         #[arg(long, value_enum, default_value_t = Format::Text)] format: Format,
         #[arg(long)] output: Option<String>,
+        /// Save all discovered URLs (one per line, deduped) to this file
+        #[arg(long = "urls-out", default_value = "urls.txt")] urls_out: String,
+        /// Don't write the discovered-URLs file (overrides --urls-out)
+        #[arg(long)] no_urls_out: bool,
+        /// Fetch + save URLs only (crawl never scans; accepted for parity with `domain`)
+        #[arg(long)] urls_only: bool,
     },
     /// DOM XSS scan: cross-line taint + postMessage; --dynamic = instrumented browser canary
     Dom {
@@ -101,6 +107,22 @@ enum Cmd {
         /// Blind callback URL, e.g. https://your-id.xss.ht
         #[arg(long)]
         blind: Option<String>,
+        /// Manual payload to craft/print (repeatable; {marker}/{callback} expand)
+        #[arg(long = "payload")] payload: Vec<String>,
+        /// File with one manual payload per line (repeatable)
+        #[arg(long = "payload-file")] payload_file: Vec<String>,
+        /// Payload template with {marker}/{callback} placeholders (repeatable)
+        #[arg(long = "payload-template")] payload_template: Vec<String>,
+        /// Encode variants: entity|url|double-url|unicode|case|hex (repeatable)
+        #[arg(long = "encode")] encode: Vec<String>,
+        /// Craft variants for this tag (svg, img, script, details, a, iframe, ...)
+        #[arg(long)] tag: Option<String>,
+        /// Event handler for crafted variants (default: per-tag, e.g. svg=onload)
+        #[arg(long)] event: Option<String>,
+        /// Extra attribute inserted verbatim, e.g. --attr "src=x" / --attr autofocus
+        #[arg(long)] attr: Option<String>,
+        /// Handler JS body for crafted variants
+        #[arg(long, default_value = "alert(1)")] js: String,
     },
 }
 
@@ -127,6 +149,18 @@ struct ScanArgs {
     /// Actually inject blind payloads (they fire later, e.g. in an admin panel)
     #[arg(long)]
     blind_inject: bool,
+    /// Manual payload, tried BEFORE built-ins (repeatable; {marker}/{callback} expand)
+    #[arg(long = "payload")]
+    payload: Vec<String>,
+    /// File with one manual payload per line, tried before built-ins (repeatable)
+    #[arg(long = "payload-file")]
+    payload_file: Vec<String>,
+    /// Payload template with {marker}/{callback} placeholders (repeatable)
+    #[arg(long = "payload-template")]
+    payload_template: Vec<String>,
+    /// Resolved manual payloads (not a CLI flag)
+    #[arg(skip)]
+    custom_payloads: Vec<String>,
     /// Skip payload fuzzing, reflection + DOM grep only (fast triage)
     #[arg(long)]
     reflect_only: bool,
@@ -236,6 +270,21 @@ struct DomainArgs {
     #[arg(long)] no_param_discovery: bool,
     /// Cap on scan targets (0 = no cap, test everything found)
     #[arg(long, default_value_t = 0)] max_scan_targets: usize,
+    /// Save all discovered URLs (one per line, deduped) to this file,
+    /// written after discovery and before scanning starts
+    #[arg(long = "urls-out", default_value = "urls.txt")] urls_out: String,
+    /// Don't write the discovered-URLs file (overrides --urls-out)
+    #[arg(long)] no_urls_out: bool,
+    /// Only fetch + save URLs (--urls-out); skip parameter discovery and all scanning
+    #[arg(long)] urls_only: bool,
+    /// Manual payload, tried BEFORE built-ins (repeatable; {marker}/{callback} expand)
+    #[arg(long = "payload")] payload: Vec<String>,
+    /// File with one manual payload per line, tried before built-ins (repeatable)
+    #[arg(long = "payload-file")] payload_file: Vec<String>,
+    /// Payload template with {marker}/{callback} placeholders (repeatable)
+    #[arg(long = "payload-template")] payload_template: Vec<String>,
+    /// Blind callback URL (expands {callback} in manual payloads/templates)
+    #[arg(long)] blind: Option<String>,
 }
 
 #[derive(Serialize, Default)]
@@ -258,6 +307,9 @@ struct Finding {
     contexts: Vec<String>,
     /// Encoder that confirmed the payload (none/html_entity_numeric/...)
     encoder: Option<String>,
+    /// custom (--payload/--payload-file/--payload-template) | builtin
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    payload_source: Option<String>,
     /// Per-char survival classification (--per-char)
     char_status: BTreeMap<String, String>,
     likely_exploitable: bool,
@@ -429,6 +481,31 @@ async fn probe_char_status(
     out
 }
 
+/// Resolve manual payloads from --payload / --payload-file /
+/// --payload-template, expanding {marker} and {callback}.
+fn resolve_custom_payloads(raw: &[String], files: &[String], templates: &[String],
+                           callback: Option<&str>) -> Result<Vec<String>> {
+    let mut all: Vec<String> = Vec::new();
+    all.extend(raw.iter().cloned());
+    for f in files {
+        let text = std::fs::read_to_string(f)
+            .with_context(|| format!("reading --payload-file {f}"))?;
+        all.extend(text.lines().map(|l| l.trim().to_string())
+            .filter(|l| !l.is_empty() && !l.starts_with('#')));
+    }
+    all.extend(templates.iter().cloned());
+    let mut out = Vec::new();
+    for p in all {
+        let expanded = payloads::expand_template(p.trim(), callback);
+        if expanded.contains("{callback}") {
+            anyhow::bail!("payload uses {{callback}} but no callback URL given \
+                (scan/domain/payloads: pass --blind <url>): {p}");
+        }
+        out.push(expanded);
+    }
+    Ok(dedupe_exact(out))
+}
+
 async fn scan_url(client: &reqwest::Client, raw: &str, args: &ScanArgs) -> UrlReport {
     let mut rep = UrlReport {
         url: raw.to_string(),
@@ -535,6 +612,7 @@ async fn scan_url(client: &reqwest::Client, raw: &str, args: &ScanArgs) -> UrlRe
             verify_note: None,
             contexts: all_contexts.iter().map(|c| c.to_string()).collect(),
             encoder: None,
+            payload_source: None,
             char_status: BTreeMap::new(),
             likely_exploitable: false,
         };
@@ -550,10 +628,17 @@ async fn scan_url(client: &reqwest::Client, raw: &str, args: &ScanArgs) -> UrlRe
         if !args.reflect_only {
             let mut tried: Vec<String> = Vec::new();
             'outer: for c in &all_contexts {
-                for payload in payloads::for_context(c) {
+                // Manual payloads first -- especially when a WAF is in
+                // front (rep.waf_hint), the user's crafted bypass gets
+                // tried before any built-in, with encoder rotation on.
+                let mut ordered: Vec<(String, bool)> = args.custom_payloads.iter()
+                    .map(|p| (p.clone(), true)).collect();
+                ordered.extend(payloads::for_context(c).into_iter().map(|p| (p, false)));
+                for (payload, is_custom) in ordered {
                     if tried.contains(&payload) { continue; }
                     tried.push(payload.clone());
-                    let encoders: &[&str] = if args.encoders { payloads::ENCODER_ORDER } else { &["none"] };
+                    let rotate = args.encoders || (is_custom && rep.waf_hint.is_some());
+                    let encoders: &[&str] = if rotate { payloads::ENCODER_ORDER } else { &["none"] };
                     for enc in encoders {
                         let sent = payloads::encode(enc, &payload);
                         if let Ok(r) = send_value(client, &base, param, &sent, args).await {
@@ -563,6 +648,8 @@ async fn scan_url(client: &reqwest::Client, raw: &str, args: &ScanArgs) -> UrlRe
                                 finding.payload_url = Some(set_param(&base, param, &sent).to_string());
                                 finding.payload = Some(payload.clone());
                                 finding.encoder = Some(enc.to_string());
+                                finding.payload_source = Some(
+                                    if is_custom { "custom" } else { "builtin" }.into());
                                 finding.context = c.to_string();
                                 finding.status = "reflected_unencoded".into();
                                 break 'outer;
@@ -594,6 +681,7 @@ async fn scan_url(client: &reqwest::Client, raw: &str, args: &ScanArgs) -> UrlRe
                     verify_note: None,
                     contexts: vec![ctx.to_string()],
                     encoder: None,
+                    payload_source: None,
                     char_status: BTreeMap::new(),
                     likely_exploitable: false,
                 });
@@ -663,6 +751,7 @@ async fn stored_check(
             verify_note: None,
             contexts,
             encoder: None,
+            payload_source: None,
             char_status: BTreeMap::new(),
             likely_exploitable: status == "stored_unencoded",
         });
@@ -785,6 +874,10 @@ fn print_text(report: &Report) -> String {
             d.forms_found, d.js_endpoints, d.wayback_urls,
             d.common_paths_found.len(), d.params_discovered.len(),
             d.scan_targets, d.post_form_targets));
+        if let Some(f) = &d.urls_file {
+            s.push_str(&format!("    urls: {} saved to {f}{}\n", d.urls_saved,
+                if d.urls_only { " (--urls-only: no scanning)" } else { "" }));
+        }
         for n in &d.notes { s.push_str(&format!("    note: {n}\n")); }
     }
     for t in &report.targets {
@@ -812,6 +905,9 @@ fn print_text(report: &Report) -> String {
             }
             if let Some(enc) = &f.encoder {
                 if enc != "none" { s.push_str(&format!("           encoder: {enc}\n")); }
+            }
+            if let Some(src) = &f.payload_source {
+                if src == "custom" { s.push_str("           payload source: custom (--payload)\n"); }
             }
             if !f.char_status.is_empty() {
                 let cs: Vec<String> = f.char_status.iter().map(|(c, st)| format!("{c}:{st}")).collect();
@@ -877,6 +973,10 @@ fn html_report(report: &Report) -> String {
             esc(&d.target), d.discovered_urls, d.crawled_pages, d.rendered_pages,
             d.forms_found, d.js_endpoints, d.wayback_urls, d.common_paths_found.len(),
             d.params_discovered.len(), d.scan_targets, d.post_form_targets));
+        if let Some(f) = &d.urls_file {
+            b.push_str(&format!("<p>urls: {} saved to <code>{}</code>{}</p>", d.urls_saved, esc(f),
+                if d.urls_only { " (--urls-only: no scanning)" } else { "" }));
+        }
     }
     if let Some(c) = &report.crawl {
         b.push_str(&format!("<h2>Crawl</h2><p>{} pages, {} forms, {} JS-mined endpoints.</p>",
@@ -1034,6 +1134,54 @@ fn merge_into(base: &mut Report, other: Report) {
     }
 }
 
+/// Exact dedupe (preserves first-seen order and distinct query values,
+/// unlike domain::dedupe_urls which collapses by path + param-name set).
+fn dedupe_exact(urls: impl IntoIterator<Item = String>) -> Vec<String> {
+    let mut seen = std::collections::BTreeSet::new();
+    let mut out = Vec::new();
+    for u in urls {
+        let u = u.trim().to_string();
+        if !u.is_empty() && seen.insert(u.clone()) {
+            out.push(u);
+        }
+    }
+    out
+}
+
+/// Write discovered URLs one per line (exact-deduped) to `path`,
+/// creating parent directories if needed. Returns count written.
+fn write_urls_file(path: &str, urls: impl IntoIterator<Item = String>) -> Result<usize> {
+    let urls = dedupe_exact(urls);
+    if let Some(parent) = std::path::Path::new(path).parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)
+                .with_context(|| format!("creating directory for --urls-out {path}"))?;
+        }
+    }
+    let mut body = urls.join("\n");
+    if !body.is_empty() { body.push('\n'); }
+    std::fs::write(path, body).with_context(|| format!("writing --urls-out {path}"))?;
+    Ok(urls.len())
+}
+
+/// Write the domain sweep's discovered URLs to --urls-out (unless
+/// --no-urls-out) and record it in the report. Called right after the
+/// crawl (so the file exists early) and again before scanning with the
+/// param/form targets included.
+fn save_domain_urls(args: &DomainArgs, drep: &mut domain::DomainReport,
+                    urls: impl IntoIterator<Item = String>) -> Result<()> {
+    if args.no_urls_out {
+        drep.urls_file = None;
+        drep.urls_saved = 0;
+        return Ok(());
+    }
+    let n = write_urls_file(&args.urls_out, urls)?;
+    drep.urls_file = Some(args.urls_out.clone());
+    drep.urls_saved = n;
+    eprintln!("    urls: {n} discovered URL(s) saved to {}", args.urls_out);
+    Ok(())
+}
+
 /// `domain` command: fetch ALL URLs, then test everything.
 async fn run_domain(args: DomainArgs) -> Result<()> {
     let start = domain::normalize_target(&args.target).map_err(anyhow::Error::msg)?;
@@ -1041,7 +1189,14 @@ async fn run_domain(args: DomainArgs) -> Result<()> {
     let client = make_client(args.timeout)?;
     let fetcher = crawler::Fetcher { client: &client, cookie: args.cookie.as_deref(),
         headers: &args.headers, rate_limiter: rate_limiter.clone() };
-    let mut drep = domain::DomainReport { target: start.to_string(), ..Default::default() };
+    let custom_payloads = resolve_custom_payloads(
+        &args.payload, &args.payload_file, &args.payload_template,
+        args.blind.as_deref())?;
+    if !custom_payloads.is_empty() {
+        eprintln!("custom payloads: {} loaded (tried before built-ins)", custom_payloads.len());
+    }
+    let mut drep = domain::DomainReport { target: start.to_string(),
+        urls_only: args.urls_only, ..Default::default() };
     eprintln!("=== xssferret domain: {start} ===");
 
     // 1) Wayback CDX archive URLs (seeds)
@@ -1095,12 +1250,17 @@ async fn run_domain(args: DomainArgs) -> Result<()> {
     for ep in &crawl.js_endpoints {
         if let Ok(abs) = start.join(ep) { all_urls.push(abs.to_string()); }
     }
+    let raw_urls = all_urls.clone();
     let all_urls = domain::dedupe_urls(all_urls);
     drep.discovered_urls = all_urls.len();
+    // Save discovered URLs to urls.txt (or --urls-out) BEFORE any scanning
+    save_domain_urls(&args, &mut drep, raw_urls.iter().cloned())?;
 
     // 4) Parameter discovery on discovered paths
     let mut param_targets: Vec<String> = Vec::new();
-    if !args.no_param_discovery {
+    if args.urls_only {
+        eprintln!("[4/5] parameter discovery skipped (--urls-only)");
+    } else if !args.no_param_discovery {
         eprintln!("[4/5] parameter discovery ({} common params per path)...", domain::COMMON_PARAMS.len());
         let (targets, found) = domain::discover_params(&fetcher, &all_urls, 60).await;
         eprintln!("    {} reflecting parameter(s) discovered", found.len());
@@ -1121,7 +1281,7 @@ async fn run_domain(args: DomainArgs) -> Result<()> {
             }
         }
     }
-    get_targets.extend(param_targets);
+    get_targets.extend(param_targets.iter().cloned());
     for form in &crawl.forms_found {
         if let Some(t) = form_target_url(form) {
             if form.method == "POST" { post_targets.push(t); } else { get_targets.push(t); }
@@ -1129,6 +1289,26 @@ async fn run_domain(args: DomainArgs) -> Result<()> {
     }
     let mut get_targets = domain::dedupe_urls(get_targets);
     let mut post_targets = domain::dedupe_urls(post_targets);
+    // Final urls file: everything discovered + param/form targets,
+    // still before scanning starts (and before --max-scan-targets caps)
+    let mut file_urls = raw_urls.clone();
+    file_urls.extend(param_targets.iter().cloned());
+    file_urls.extend(get_targets.iter().cloned());
+    file_urls.extend(post_targets.iter().cloned());
+    save_domain_urls(&args, &mut drep, file_urls)?;
+    if args.urls_only {
+        drep.scan_targets = 0;
+        drep.post_form_targets = 0;
+        drep.notes.push("--urls-only: URLs fetched and saved, no scanning performed".into());
+        eprintln!("[5/5] --urls-only: skipping scan. Reuse with: xssferret scan --list {}",
+            if args.no_urls_out { "<urls file>" } else { &args.urls_out });
+        let report = Report { tool: "xssferret", version: env!("CARGO_PKG_VERSION"),
+            targets: Vec::new(),
+            summary: BTreeMap::from([("targets".into(), 0),
+                ("urls_saved".into(), drep.urls_saved)]),
+            crawl: Some(crawl), domain: Some(drep), remediation: remediation() };
+        return output_report(&report, &args.format, &args.output);
+    }
     if args.max_scan_targets > 0 {
         get_targets.truncate(args.max_scan_targets);
         post_targets.truncate(args.max_scan_targets);
@@ -1137,7 +1317,10 @@ async fn run_domain(args: DomainArgs) -> Result<()> {
     drep.post_form_targets = post_targets.len();
 
     let mut scan = ScanArgs {
-        url: None, list: None, param: None, blind: None, blind_inject: false,
+        url: None, list: None, param: None, blind: args.blind.clone(), blind_inject: false,
+        payload: args.payload.clone(), payload_file: args.payload_file.clone(),
+        payload_template: args.payload_template.clone(),
+        custom_payloads: custom_payloads.clone(),
         reflect_only: false, verify: args.verify,
         chrome_path: args.chrome_path.clone(), verify_timeout: 15,
         cookie: args.cookie.clone(), headers: args.headers.clone(),
@@ -1177,7 +1360,7 @@ async fn run_domain(args: DomainArgs) -> Result<()> {
 async fn main() -> Result<()> {
     let cli = Cli::parse();
     match cli.cmd {
-        Cmd::Crawl { url, max_pages, cookie, headers, timeout, render, render_interact, depth, include_subdomains, chrome_path, rate_limit, format, output } => {
+        Cmd::Crawl { url, max_pages, cookie, headers, timeout, render, render_interact, depth, include_subdomains, chrome_path, rate_limit, format, output, urls_out, no_urls_out, urls_only } => {
             let client = make_client(timeout)?;
             let start = Url::parse(&url).context("bad URL")?;
             let fetcher = crawler::Fetcher { client: &client, cookie: cookie.as_deref(), headers: &headers,
@@ -1188,6 +1371,19 @@ async fn main() -> Result<()> {
                 max_pages, max_depth: depth, include_subdomains,
                 render: render_opts, extra_seeds: Vec::new(), progress: false }).await;
             if let Some(note) = &crawl.render_note { eprintln!("note: {note}"); }
+            if !no_urls_out {
+                let mut urls: Vec<String> = vec![start.to_string()];
+                urls.extend(crawl.discovered_urls.iter().cloned());
+                urls.extend(crawl.in_scope_urls.iter().cloned());
+                urls.extend(crawl.pages_visited.iter().map(|pg| pg.url.clone()));
+                urls.extend(crawl.forms_found.iter().map(|f| f.action.clone()));
+                for ep in &crawl.js_endpoints {
+                    if let Ok(abs) = start.join(ep) { urls.push(abs.to_string()); }
+                }
+                let n = write_urls_file(&urls_out, urls)?;
+                eprintln!("urls: {n} discovered URL(s) saved to {urls_out}{}",
+                    if urls_only { " (--urls-only)" } else { "" });
+            }
             match format {
                 Format::Json => {
                     let out = serde_json::to_string_pretty(&crawl)?;
@@ -1212,7 +1408,9 @@ async fn main() -> Result<()> {
             let client = make_client(timeout)?;
             let mut args = ScanArgs {
                 url: Some(url.clone()), list: None, param: None, blind: None,
-                blind_inject: false, reflect_only: true, verify: false,
+                blind_inject: false, payload: Vec::new(), payload_file: Vec::new(),
+                payload_template: Vec::new(), custom_payloads: Vec::new(),
+                reflect_only: true, verify: false,
                 chrome_path: chrome_path.clone(), verify_timeout: 15,
                 cookie: cookie.clone(), headers: headers.clone(), timeout, delay: 0,
                 post: false, json: false, per_char: false, scan_headers: false,
@@ -1242,6 +1440,9 @@ async fn main() -> Result<()> {
         Cmd::Listen { host, port, webhook, tunnel } => blind::listen(&host, port, webhook, tunnel).await,
         Cmd::Domain(args) => run_domain(args).await,
         Cmd::Full { url, max_pages, max_scan_targets, mut scan } => {
+            scan.custom_payloads = resolve_custom_payloads(
+                &scan.payload, &scan.payload_file, &scan.payload_template,
+                scan.blind.as_deref())?;
             scan.rate_limiter = ratelimit::RateLimiter::new(scan.rate_limit);
             let client = make_client(scan.timeout)?;
             let start = Url::parse(&url).context("bad URL")?;
@@ -1273,7 +1474,8 @@ async fn main() -> Result<()> {
             let report = run_scan(&client, candidates, &scan, Some(crawl)).await?;
             output_report(&report, &scan.format, &scan.output)
         }
-        Cmd::Payloads { context, blind } => {
+        Cmd::Payloads { context, blind, payload, payload_file, payload_template,
+                        encode, tag, event, attr, js } => {
             let ctx = match context.as_str() {
                 "attribute_double" => Context::AttributeDouble,
                 "attribute_single" => Context::AttributeSingle,
@@ -1284,8 +1486,54 @@ async fn main() -> Result<()> {
                 "css_context" => Context::Css,
                 _ => Context::Html,
             };
-            for p in payloads::for_context(&ctx) {
-                println!("{p}");
+            // Validate crafting inputs up front
+            if let Some(tg) = &tag {
+                if tg.is_empty() || !tg.chars().next().unwrap().is_ascii_alphabetic()
+                    || !tg.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
+                    anyhow::bail!("bad --tag '{tg}' (letters/digits/- only, e.g. svg)");
+                }
+            }
+            if let Some(ev) = &event {
+                let evl = ev.to_ascii_lowercase();
+                if !evl.starts_with("on") || evl.len() < 3
+                    || !evl.chars().all(|c| c.is_ascii_alphabetic()) {
+                    anyhow::bail!("bad --event '{ev}' (e.g. onload, onerror, onmouseover)");
+                }
+            }
+            if let Some(at) = &attr {
+                if at.contains('>') || at.contains('\n') {
+                    anyhow::bail!("bad --attr '{at}' (single attribute, no '>', e.g. src=x)");
+                }
+            }
+            for enc in &encode {
+                if payloads::encode_named(enc, "x").is_none() {
+                    anyhow::bail!("bad --encode '{enc}' (one of: {})",
+                        payloads::ENCODE_NAMES.join("|"));
+                }
+            }
+            let custom = resolve_custom_payloads(
+                &payload, &payload_file, &payload_template, blind.as_deref())?;
+            let mut bases: Vec<String> = custom;
+            if tag.is_some() || event.is_some() || attr.is_some() {
+                let tg = tag.as_deref().unwrap_or("svg");
+                let prefix = payloads::context_prefix(&ctx);
+                bases.extend(payloads::craft(tg, event.as_deref(), attr.as_deref(), &js)
+                    .into_iter().map(|v| format!("{prefix}{v}")));
+            }
+            if bases.is_empty() {
+                bases = payloads::for_context(&ctx);
+            }
+            let bases = dedupe_exact(bases);
+            if encode.is_empty() {
+                for p in &bases { println!("{p}"); }
+            } else {
+                let mut variants: Vec<String> = Vec::new();
+                for enc in &encode {
+                    for p in &bases {
+                        variants.push(payloads::encode_named(enc, p).unwrap());
+                    }
+                }
+                for p in dedupe_exact(variants) { println!("{p}"); }
             }
             if let Some(cb) = blind {
                 let set = blind::generate(&cb, "payloads");
@@ -1295,6 +1543,13 @@ async fn main() -> Result<()> {
             Ok(())
         }
         Cmd::Scan(mut args) => {
+            args.custom_payloads = resolve_custom_payloads(
+                &args.payload, &args.payload_file, &args.payload_template,
+                args.blind.as_deref())?;
+            if !args.custom_payloads.is_empty() {
+                eprintln!("custom payloads: {} loaded (tried before built-ins)",
+                    args.custom_payloads.len());
+            }
             args.rate_limiter = ratelimit::RateLimiter::new(args.rate_limit);
             let mut urls: Vec<String> = Vec::new();
             if let Some(u) = &args.url {
@@ -1334,5 +1589,42 @@ async fn main() -> Result<()> {
             output_report(&report, &args.format, &args.output)?;
             Ok(())
         }
+    }
+}
+
+#[cfg(test)]
+mod urls_out_tests {
+    use super::*;
+
+    #[test]
+    fn dedupe_exact_keeps_distinct_query_values() {
+        let out = dedupe_exact(vec![
+            "https://x.test/a?id=1".into(),
+            "https://x.test/a?id=2".into(),
+            "https://x.test/a?id=1".into(),
+            "  https://x.test/b  ".into(),
+            "".into(),
+        ]);
+        assert_eq!(out, vec![
+            "https://x.test/a?id=1",
+            "https://x.test/a?id=2",
+            "https://x.test/b",
+        ]);
+    }
+
+    #[test]
+    fn write_urls_file_creates_parent_dirs_one_per_line() {
+        let dir = std::env::temp_dir()
+            .join(format!("xssferret-urls-test-{}", std::process::id()));
+        let path = dir.join("sub").join("urls.txt");
+        let n = write_urls_file(path.to_str().unwrap(), vec![
+            "https://x.test/".into(),
+            "https://x.test/".into(),
+            "https://x.test/search?q=1".into(),
+        ]).unwrap();
+        assert_eq!(n, 2);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(),
+            "https://x.test/\nhttps://x.test/search?q=1\n");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

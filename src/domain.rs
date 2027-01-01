@@ -21,6 +21,15 @@ pub struct DomainReport {
     pub scan_targets: usize,
     pub post_form_targets: usize,
     pub stored_check_pages: Vec<String>,
+    /// File the discovered URLs were saved to (--urls-out), if written
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub urls_file: Option<String>,
+    /// How many deduped URLs were written to `urls_file`
+    #[serde(default)]
+    pub urls_saved: usize,
+    /// True when --urls-only: fetched + saved, nothing scanned
+    #[serde(default)]
+    pub urls_only: bool,
     pub notes: Vec<String>,
 }
 
