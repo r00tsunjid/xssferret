@@ -11,6 +11,7 @@ mod crawler;
 mod dom;
 mod waf;
 mod payloads;
+mod ratelimit;
 mod verify;
 
 use anyhow::{Context as _, Result};
@@ -40,6 +41,11 @@ enum Cmd {
         #[arg(long)] cookie: Option<String>,
         #[arg(long = "header")] headers: Vec<String>,
         #[arg(long, default_value_t = 10)] timeout: u64,
+        /// Render each page in headless Chrome; collect links/forms from post-JS DOM
+        #[arg(long)] render: bool,
+        #[arg(long)] chrome_path: Option<String>,
+        /// Max requests/second (token bucket, shared across threads; 0 = unlimited)
+        #[arg(long, default_value_t = 0.0)] rate_limit: f64,
         #[arg(long, value_enum, default_value_t = Format::Text)] format: Format,
         #[arg(long)] output: Option<String>,
     },
@@ -63,6 +69,8 @@ enum Cmd {
     Listen {
         #[arg(long, default_value = "0.0.0.0")] host: String,
         #[arg(long, default_value_t = 8000)] port: u16,
+        /// POST each hit as JSON to this webhook (Slack/Discord/generic)
+        #[arg(long)] webhook: Option<String>,
     },
     /// Crawl, then scan every discovered param'd URL + DOM scan
     Full {
@@ -145,6 +153,21 @@ struct ScanArgs {
     #[arg(long)] dynamic_dom: bool,
     /// Concurrent target scans (for --list)
     #[arg(long, default_value_t = 1)] threads: usize,
+    /// Max requests/second across all threads (token bucket; 0 = unlimited).
+    /// Browser verify/render page loads are not counted.
+    #[arg(long, default_value_t = 0.0)] rate_limit: f64,
+    /// Stored-XSS second-order check: inject marker+payload, then re-fetch
+    /// the same URL and any --stored-url listing pages looking for it
+    #[arg(long)] stored: bool,
+    /// Extra listing page to re-fetch for --stored (repeatable)
+    #[arg(long = "stored-url")] stored_urls: Vec<String>,
+    /// Seconds to wait after injecting before re-fetching (--stored)
+    #[arg(long, default_value_t = 0)] stored_wait: u64,
+    /// (full) Render crawled pages in headless Chrome for post-JS links/forms
+    #[arg(long)] render: bool,
+    /// Shared token bucket built from --rate-limit (not a CLI flag)
+    #[arg(skip)]
+    rate_limiter: Option<std::sync::Arc<ratelimit::RateLimiter>>,
     #[arg(long, value_enum, default_value_t = Format::Text)]
     format: Format,
     /// Write report to this file instead of stdout
@@ -210,6 +233,7 @@ fn remediation() -> BTreeMap<String, String> {
         ("reflection", "Context-aware output encoding (HTML-entity for body/attributes, JS-string escape for script contexts) plus a strict Content-Security-Policy. Never rely on a blocklist alone."),
         ("dom", "Avoid innerHTML/document.write/eval with values from location, postMessage or document.referrer. Use textContent/createElement, or DOMPurify if HTML rendering is required."),
         ("postmessage", "Validate event.origin against an explicit allow-list before trusting event.data; never use '*' as targetOrigin."),
+        ("stored", "Encode on output everywhere the stored value is rendered (listing, detail, admin views); sanitize rich text with DOMPurify server-side too. Stored payloads fire for every viewer, not just the submitter."),
         ("blind", "Encode on output wherever the value is later rendered (admin panels, log viewers) -- no immediate response does not mean safe downstream."),
     ].iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
 }
@@ -246,6 +270,7 @@ async fn fetch_extra(
     args: &ScanArgs,
     extra: &[(String, String)],
 ) -> Result<Resp> {
+    if let Some(rl) = &args.rate_limiter { rl.wait().await; }
     let mut req = client.get(url.clone());
     if let Some(c) = &args.cookie { req = req.header("Cookie", c); }
     for h in &args.headers {
@@ -282,6 +307,7 @@ async fn send_value(
     } else {
         pairs.push((param.to_string(), value.to_string()));
     }
+    if let Some(rl) = &args.rate_limiter { rl.wait().await; }
     let mut req = client.post(base.clone());
     if let Some(c) = &args.cookie { req = req.header("Cookie", c); }
     for h in &args.headers {
@@ -504,6 +530,11 @@ async fn scan_url(client: &reqwest::Client, raw: &str, args: &ScanArgs) -> UrlRe
             }
         }
     }
+    if args.stored {
+        for param in &params {
+            rep.findings.extend(stored_check(client, &base, param, args).await);
+        }
+    }
     if args.scan_headers {
         for h in ["User-Agent", "Referer", "X-Forwarded-For"] {
             let marker = payloads::random_marker(10);
@@ -515,6 +546,71 @@ async fn scan_url(client: &reqwest::Client, raw: &str, args: &ScanArgs) -> UrlRe
         }
     }
     rep
+}
+
+/// Stored-XSS second-order check: inject a unique marker + payload
+/// (alert argument = the verification marker, so --verify can confirm
+/// execution on the listing page), then re-fetch the same URL and any
+/// --stored-url pages. Payload verbatim = stored_unencoded; marker only
+/// (payload encoded/stripped) = stored_marker_only.
+async fn stored_check(
+    client: &reqwest::Client, base: &Url, param: &str, args: &ScanArgs,
+) -> Vec<Finding> {
+    let marker = format!("xssferretstored{}", payloads::random_marker(8));
+    let payload = format!("{marker}<svg onload=alert('{}')>", verify::VERIFY_MARKER);
+    if send_value(client, base, param, &payload, args).await.is_err() {
+        return Vec::new();
+    }
+    if args.stored_wait > 0 {
+        tokio::time::sleep(Duration::from_secs(args.stored_wait)).await;
+    }
+    let mut check_urls: Vec<Url> = vec![base.clone()];
+    for u in &args.stored_urls {
+        if let Ok(u) = Url::parse(u) { check_urls.push(u); }
+    }
+    let mut out = Vec::new();
+    for check in check_urls {
+        let Ok(r) = fetch(client, &check, args).await else { continue };
+        let (status, snippet) = if r.body.contains(&payload) {
+            ("stored_unencoded", snippet_around(&r.body, &marker))
+        } else if r.body.contains(&marker) {
+            ("stored_marker_only", snippet_around(&r.body, &marker))
+        } else {
+            continue;
+        };
+        let contexts: Vec<String> = context::analyze(&r.body, &marker)
+            .iter().map(|x| x.context.to_string()).collect();
+        out.push(Finding {
+            url: base.to_string(),
+            parameter: param.to_string(),
+            context: contexts.first().cloned().unwrap_or_else(|| "html".into()),
+            surviving_chars: String::new(),
+            payload: Some(payload.clone()),
+            status: status.into(),
+            snippet,
+            payload_url: Some(check.to_string()),
+            verified: None,
+            verify_note: None,
+            contexts,
+            encoder: None,
+            char_status: BTreeMap::new(),
+            likely_exploitable: status == "stored_unencoded",
+        });
+    }
+    out
+}
+
+fn snippet_around(body: &str, needle: &str) -> String {
+    match body.find(needle) {
+        Some(i) => {
+            let s = (0..=i.saturating_sub(60)).rev()
+                .find(|x| body.is_char_boundary(*x)).unwrap_or(0);
+            let e = (i + needle.len() + 80).min(body.len());
+            let e = (e..=body.len()).find(|x| body.is_char_boundary(*x)).unwrap_or(body.len());
+            body[s..e].replace('\n', " ")
+        }
+        None => String::new(),
+    }
 }
 
 fn context_priority(c: &Context) -> usize {
@@ -537,7 +633,8 @@ async fn verify_findings(targets: &mut [UrlReport], args: &ScanArgs) {
     let has_candidates = targets.iter().any(|t| {
         t.findings
             .iter()
-            .any(|f| f.status == "reflected_unencoded" && f.payload.is_some())
+            .any(|f| (f.status == "reflected_unencoded" || f.status == "stored_unencoded")
+                && f.payload.is_some())
     });
     if !has_candidates && !args.dynamic_dom {
         return;
@@ -549,7 +646,7 @@ async fn verify_findings(targets: &mut [UrlReport], args: &ScanArgs) {
             eprintln!("warning: --verify skipped: {e}");
             for t in targets.iter_mut() {
                 for f in t.findings.iter_mut() {
-                    if f.status == "reflected_unencoded" {
+                    if f.status == "reflected_unencoded" || f.status == "stored_unencoded" {
                         f.verified = None;
                         f.verify_note = Some(format!("skipped: {e}"));
                     }
@@ -572,15 +669,27 @@ async fn verify_findings(targets: &mut [UrlReport], args: &ScanArgs) {
     }
     for t in targets.iter_mut() {
         for f in t.findings.iter_mut() {
-            if f.status != "reflected_unencoded" {
+            if f.status != "reflected_unencoded" && f.status != "stored_unencoded" {
                 continue;
             }
             let (Some(payload), Ok(base)) = (&f.payload, Url::parse(&f.url)) else {
                 f.verify_note = Some("skipped: no payload URL".into());
                 continue;
             };
-            let vpayload = verify::verification_payload(payload);
-            let vurl = set_param(&base, &f.parameter, &vpayload);
+            // stored: payload already carries the verify marker; load the
+            // listing page where it was found. reflected: rebuild URL.
+            let vurl = if f.status == "stored_unencoded" {
+                match &f.payload_url {
+                    Some(u) => match Url::parse(u) {
+                        Ok(u) => u,
+                        Err(_) => { f.verify_note = Some("skipped: bad listing URL".into()); continue; }
+                    },
+                    None => { f.verify_note = Some("skipped: no listing URL".into()); continue; }
+                }
+            } else {
+                let vpayload = verify::verification_payload(payload);
+                set_param(&base, &f.parameter, &vpayload)
+            };
             let outcome = verifier
                 .verify_url(
                     vurl.as_str(),
@@ -611,7 +720,7 @@ fn print_text(report: &Report) -> String {
             s.push_str("    no reflection found\n");
         }
         for f in &t.findings {
-            let mark = if f.status == "reflected_unencoded" { "[VULN]" } else { "[info]" };
+            let mark = if f.status == "reflected_unencoded" || f.status == "stored_unencoded" { "[VULN]" } else { "[info]" };
             s.push_str(&format!(
                 "    {mark} param={} context={} surviving=[{}] status={}\n",
                 f.parameter, f.context, f.surviving_chars, f.status
@@ -771,7 +880,7 @@ async fn run_scan(client: &reqwest::Client, urls: Vec<String>, args: &ScanArgs,
     for t in &targets {
         for f in &t.findings {
             *summary.entry(f.status.clone()).or_default() += 1;
-            if args.verify && f.status == "reflected_unencoded" {
+            if args.verify && (f.status == "reflected_unencoded" || f.status == "stored_unencoded") {
                 let key = match f.verified {
                     Some(true) => "verified", Some(false) => "not_verified", None => "verify_skipped",
                 };
@@ -797,19 +906,24 @@ fn make_client(timeout: u64) -> Result<reqwest::Client> {
 async fn main() -> Result<()> {
     let cli = Cli::parse();
     match cli.cmd {
-        Cmd::Crawl { url, max_pages, cookie, headers, timeout, format, output } => {
+        Cmd::Crawl { url, max_pages, cookie, headers, timeout, render, chrome_path, rate_limit, format, output } => {
             let client = make_client(timeout)?;
             let start = Url::parse(&url).context("bad URL")?;
-            let fetcher = crawler::Fetcher { client: &client, cookie: cookie.as_deref(), headers: &headers };
-            let crawl = crawler::crawl(&fetcher, &start, max_pages).await;
+            let fetcher = crawler::Fetcher { client: &client, cookie: cookie.as_deref(), headers: &headers,
+                rate_limiter: ratelimit::RateLimiter::new(rate_limit) };
+            let render_opts = render.then(|| crawler::RenderOpts {
+                chrome_path, timeout: Duration::from_secs(timeout) });
+            let crawl = crawler::crawl_render(&fetcher, &start, max_pages, render_opts).await;
+            if let Some(note) = &crawl.render_note { eprintln!("note: {note}"); }
             match format {
                 Format::Json => {
                     let out = serde_json::to_string_pretty(&crawl)?;
                     match &output { Some(p) => std::fs::write(p, out)?, None => println!("{out}") }
                 }
                 _ => {
-                    println!("[+] {} pages, {} forms, {} JS-mined endpoints",
-                        crawl.pages_visited.len(), crawl.forms_found.len(), crawl.js_endpoints.len());
+                    println!("[+] {} pages ({} rendered), {} forms, {} JS-mined endpoints",
+                        crawl.pages_visited.len(), crawl.rendered_pages,
+                        crawl.forms_found.len(), crawl.js_endpoints.len());
                     for f in &crawl.forms_found {
                         println!("    form -> {}  fields={:?}", f.action, f.fields);
                     }
@@ -830,6 +944,8 @@ async fn main() -> Result<()> {
                 cookie: cookie.clone(), headers: headers.clone(), timeout, delay: 0,
                 post: false, json: false, per_char: false, scan_headers: false,
                 encoders: false, dynamic_dom: dynamic, threads: 1,
+                rate_limit: 0.0, stored: false, stored_urls: Vec::new(),
+                stored_wait: 0, render: false, rate_limiter: None,
                 format: format.clone(), output: output.clone(),
             };
             let _ = &mut args;
@@ -850,15 +966,21 @@ async fn main() -> Result<()> {
             println!("[+] also try placing payloads in headers: {:?}", set.also_try_in_headers);
             Ok(())
         }
-        Cmd::Listen { host, port } => blind::listen(&host, port).await,
-        Cmd::Full { url, max_pages, max_scan_targets, scan } => {
+        Cmd::Listen { host, port, webhook } => blind::listen(&host, port, webhook).await,
+        Cmd::Full { url, max_pages, max_scan_targets, mut scan } => {
+            scan.rate_limiter = ratelimit::RateLimiter::new(scan.rate_limit);
             let client = make_client(scan.timeout)?;
             let start = Url::parse(&url).context("bad URL")?;
             println!("=== [1/2] crawl ===");
-            let fetcher = crawler::Fetcher { client: &client, cookie: scan.cookie.as_deref(), headers: &scan.headers };
-            let crawl = crawler::crawl(&fetcher, &start, max_pages).await;
-            println!("[+] {} pages, {} forms, {} JS endpoints",
-                crawl.pages_visited.len(), crawl.forms_found.len(), crawl.js_endpoints.len());
+            let fetcher = crawler::Fetcher { client: &client, cookie: scan.cookie.as_deref(),
+                headers: &scan.headers, rate_limiter: scan.rate_limiter.clone() };
+            let render_opts = scan.render.then(|| crawler::RenderOpts {
+                chrome_path: scan.chrome_path.clone(),
+                timeout: Duration::from_secs(scan.timeout) });
+            let crawl = crawler::crawl_render(&fetcher, &start, max_pages, render_opts).await;
+            println!("[+] {} pages ({} rendered), {} forms, {} JS endpoints",
+                crawl.pages_visited.len(), crawl.rendered_pages,
+                crawl.forms_found.len(), crawl.js_endpoints.len());
             let mut candidates: Vec<String> = vec![url.clone()];
             for u in &crawl.in_scope_urls {
                 if u.contains('?') && !candidates.contains(u) { candidates.push(u.clone()); }
@@ -889,7 +1011,8 @@ async fn main() -> Result<()> {
             }
             Ok(())
         }
-        Cmd::Scan(args) => {
+        Cmd::Scan(mut args) => {
+            args.rate_limiter = ratelimit::RateLimiter::new(args.rate_limit);
             let mut urls: Vec<String> = Vec::new();
             if let Some(u) = &args.url {
                 urls.push(u.clone());

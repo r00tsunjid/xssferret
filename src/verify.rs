@@ -419,6 +419,68 @@ impl Verifier {
         Ok(hits)
     }
 
+    /// JS-render a page in headless Chrome and return the post-JS DOM
+    /// HTML, so the crawler can collect links/forms that only exist
+    /// after scripts run (SPA routes, injected forms).
+    pub async fn render_page(
+        &self,
+        url: &str,
+        cookie: Option<&str>,
+        headers: &[String],
+        timeout: Duration,
+    ) -> Result<String, String> {
+        let page = self.browser.new_page("about:blank").await
+            .map_err(|e| format!("could not open page: {e}"))?;
+        if let Some(cookie) = cookie {
+            for pair in cookie.split(';') {
+                if let Some((name, value)) = pair.trim().split_once('=') {
+                    let mut param = CookieParam::new(name.trim(), value.trim());
+                    param.url = Some(url.to_string());
+                    let _ = page.set_cookie(param).await;
+                }
+            }
+        }
+        if !headers.is_empty() {
+            let mut map = serde_json::Map::new();
+            for h in headers {
+                if let Some((k, v)) = h.split_once(':') {
+                    map.insert(k.trim().to_string(),
+                        serde_json::Value::String(v.trim().to_string()));
+                }
+            }
+            if !map.is_empty() {
+                let _ = page.execute(SetExtraHttpHeadersParams::new(
+                    Headers::new(serde_json::Value::Object(map)))).await;
+            }
+        }
+        // accept dialogs so alert() in page JS cannot hang rendering
+        if let Ok(mut stream) = page.event_listener::<EventJavascriptDialogOpening>().await {
+            let pc = page.clone();
+            tokio::spawn(async move {
+                while stream.next().await.is_some() {
+                    let _ = pc.execute(HandleJavaScriptDialogParams::new(true)).await;
+                }
+            });
+        }
+        let nav = tokio::time::timeout(timeout, page.goto(url)).await;
+        match nav {
+            Ok(Ok(_)) => {}
+            Ok(Err(e)) => { let _ = page.close().await; return Err(format!("navigation error: {e}")); }
+            Err(_) => { let _ = page.close().await; return Err("navigation timed out".into()); }
+        }
+        // let async rendering / fetch-driven DOM updates settle
+        tokio::time::sleep(Duration::from_millis(1200)).await;
+        let html = page.evaluate("document.documentElement ? document.documentElement.outerHTML : ''")
+            .await.ok()
+            .and_then(|r| r.into_value::<String>().ok());
+        let html = match html {
+            Some(h) if !h.is_empty() => h,
+            _ => page.content().await.map_err(|e| format!("could not read rendered DOM: {e}"))?,
+        };
+        let _ = page.close().await;
+        Ok(html)
+    }
+
     pub async fn close(mut self) {
         let _ = self.browser.close().await;
         self.handler.abort();

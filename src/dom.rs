@@ -71,7 +71,15 @@ pub fn grep(body: &str) -> Vec<DomHit> {
     hits
 }
 
-// ---- Advanced static DOM scan: cross-line taint tracking ----
+// ---- Advanced static DOM scan: taint tracking ----
+//
+// Heuristic (no full JS AST), but follows: reassignment + `+=`, string
+// concat, template literals (`${x}`), array/object member assignment
+// (`a[0]=`, `o.x=`, `a.push(x)`), destructuring, function parameters and
+// return values (same-script functions), closures capturing tainted
+// outer variables, and known sanitizers (DOMPurify.sanitize, escapeHtml,
+// encodeURIComponent, ...) which clear taint. Cross-file/framework
+// internals still need --dynamic.
 
 #[derive(Debug, Serialize, Clone)]
 pub struct DomFinding {
@@ -92,31 +100,15 @@ const SOURCE_PATTERNS: &[&str] = &[
     "document.documentURI", "document.referrer", "window.name",
     "document.cookie", "URLSearchParams",
 ];
+const SANITIZERS: &[&str] = &[
+    "DOMPurify.sanitize", "sanitizeHtml", "escapeHtml", "escapeHTML",
+    "encodeURIComponent", "encodeURI(", "textContent",
+];
 
 fn is_ident(s: &str) -> bool {
     !s.is_empty()
         && s.chars().next().map(|c| c.is_ascii_alphabetic() || c == '_' || c == '$').unwrap_or(false)
         && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$')
-}
-
-/// Parse `lhs = rhs` assignments on a line (bare var, not obj.prop).
-fn assignment(line: &str) -> Option<(String, String)> {
-    let eq = line.find('=')?;
-    if line[eq..].starts_with("==") || line[eq..].starts_with("=>") {
-        return None;
-    }
-    let mut lhs = line[..eq].trim();
-    for kw in ["var ", "let ", "const "] {
-        if let Some(rest) = lhs.strip_prefix(kw) {
-            lhs = rest.trim();
-        }
-    }
-    // take last token (handles `a, b = ...` loosely)
-    let lhs = lhs.rsplit(|c: char| c.is_whitespace() || c == ';' || c == ',').next()?.trim();
-    if !is_ident(lhs) {
-        return None; // property access like el.innerHTML, or comparison
-    }
-    Some((lhs.to_string(), line[eq + 1..].trim().trim_end_matches(';').trim().to_string()))
 }
 
 fn word_in(hay: &str, word: &str) -> bool {
@@ -128,40 +120,377 @@ fn word_in(hay: &str, word: &str) -> bool {
     })
 }
 
-/// Cross-line taint tracking within one script body + postMessage
-/// origin-check detection (CWE-346).
-pub fn taint_track(origin: &str, code: &str) -> Vec<DomFinding> {
-    let mut findings = Vec::new();
-    let mut tainted: Vec<String> = Vec::new();
-    for (idx, line) in code.lines().enumerate() {
-        if let Some((lhs, rhs)) = assignment(line) {
-            let from_source = SOURCE_PATTERNS.iter().any(|s| rhs.contains(s));
-            let from_tainted = tainted.iter().any(|v| word_in(&rhs, v));
-            if (from_source || from_tainted) && !tainted.contains(&lhs) {
-                tainted.push(lhs);
+#[derive(Clone, Debug)]
+struct FuncDef {
+    name: String,
+    params: Vec<String>,
+    #[allow(dead_code)]
+    body: String,          // body text (or arrow expression)
+    returns: Vec<String>,  // return expressions
+    start: usize,          // byte offset in code
+    end: usize,
+}
+
+fn brace_match(code: &str, open: usize) -> usize {
+    let mut depth = 0i32;
+    for (i, c) in code[open..].char_indices() {
+        match c {
+            '{' => depth += 1,
+            '}' => { depth -= 1; if depth == 0 { return open + i; } }
+            _ => {}
+        }
+    }
+    code.len().saturating_sub(1)
+}
+
+fn parse_params(s: &str) -> Vec<String> {
+    s.split(',').map(|p| p.trim().split('=').next().unwrap_or("").trim()
+        .trim_start_matches("...").to_string())
+        .filter(|p| is_ident(p)).collect()
+}
+
+fn collect_returns(body: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut pos = 0;
+    while let Some(rel) = body[pos..].find("return") {
+        let start = pos + rel;
+        if word_in(&body[start..(start+7).min(body.len())], "return") {
+            let expr = body[start + 6..].split(';').next().unwrap_or("").trim();
+            if !expr.is_empty() { out.push(expr.to_string()); }
+        }
+        pos = start + 6;
+    }
+    out
+}
+
+/// Collect same-script function definitions: `function f(p){}`,
+/// `const f = function(p){}`, `const f = (p) => {}` / `=> expr`.
+fn collect_functions(code: &str) -> Vec<FuncDef> {
+    let mut funcs = Vec::new();
+    // function declarations / expressions
+    let mut pos = 0;
+    while let Some(rel) = code[pos..].find("function") {
+        let start = pos + rel;
+        let rest = &code[start + 8..];
+        let rest = rest.trim_start();
+        let (name, after_name) = match rest.find('(') {
+            Some(o) => {
+                let n = rest[..o].trim().to_string();
+                (n, o)
+            }
+            None => break,
+        };
+        let Some(close) = rest[after_name..].find(')') else { break };
+        let params = parse_params(&rest[after_name + 1..after_name + close]);
+        let after = &rest[after_name + close + 1..];
+        let Some(brace) = after.find('{') else { break };
+        let body_open = code.len() - after.len() + brace;
+        let body_close = brace_match(code, body_open);
+        let body = code[body_open + 1..body_close].to_string();
+        // anonymous: look back for `name =` / `name:`
+        let name = if is_ident(&name) { name } else {
+            let before = code[..start].trim_end().trim_end_matches('=').trim_end();
+            before.rsplit(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '$'))
+                .next().unwrap_or("").to_string()
+        };
+        if is_ident(&name) {
+            funcs.push(FuncDef { returns: collect_returns(&body), name, params, body,
+                start, end: body_close });
+        }
+        pos = start + 8;
+    }
+    // arrow functions: name = (params) => body  |  name = param => body
+    let mut pos = 0;
+    while let Some(rel) = code[pos..].find("=>") {
+        let arrow = pos + rel;
+        let before = code[..arrow].trim_end();
+        // params: (...) immediately before, or single ident
+        let (params, before_params) = if before.ends_with(')') {
+            match before.rfind('(') {
+                Some(o) => (parse_params(&before[o + 1..before.len() - 1]), &before[..o]),
+                None => (vec![], before),
+            }
+        } else {
+            let id = before.rsplit(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '$'))
+                .next().unwrap_or("");
+            (if is_ident(id) { vec![id.to_string()] } else { vec![] },
+             &before[..before.len().saturating_sub(id.len())])
+        };
+        let bp = before_params.trim_end().trim_end_matches('=').trim_end();
+        let name = bp.rsplit(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '$'))
+            .next().unwrap_or("").to_string();
+        let after = code[arrow + 2..].trim_start();
+        let after_off = code.len() - after.len();
+        let (body, end) = if after.starts_with('{') {
+            let close = brace_match(code, after_off);
+            (code[after_off + 1..close].to_string(), close)
+        } else {
+            let expr = after.split(';').next().unwrap_or("").trim().to_string();
+            let e = after_off + expr.len();
+            (format!("return {expr}"), e)
+        };
+        if is_ident(&name) && !funcs.iter().any(|f| f.name == name && f.start == arrow) {
+            funcs.push(FuncDef { returns: collect_returns(&body), name, params, body,
+                start: arrow, end });
+        }
+        pos = arrow + 2;
+    }
+    funcs
+}
+
+/// Split call arguments at top-level commas.
+fn split_args(s: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let (mut depth, mut cur) = (0i32, String::new());
+    for c in s.chars() {
+        match c {
+            '(' | '[' | '{' => { depth += 1; cur.push(c); }
+            ')' | ']' | '}' => { depth -= 1; cur.push(c); }
+            ',' if depth == 0 => { out.push(cur.trim().to_string()); cur = String::new(); }
+            _ => cur.push(c),
+        }
+    }
+    if !cur.trim().is_empty() { out.push(cur.trim().to_string()); }
+    out
+}
+
+/// Find `name(args)` calls in an expression.
+fn calls_in(expr: &str) -> Vec<(String, Vec<String>)> {
+    let mut out = Vec::new();
+    let bytes = expr.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_alphabetic() || bytes[i] == b'_' || bytes[i] == b'$' {
+            let s = i;
+            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] == b'$') { i += 1; }
+            let name = &expr[s..i];
+            let mut j = i;
+            while j < bytes.len() && bytes[j] == b' ' { j += 1; }
+            if j < bytes.len() && bytes[j] == b'(' && !matches!(name, "if" | "for" | "while" | "return" | "function") {
+                // match paren
+                let mut depth = 0i32;
+                let mut k = j;
+                while k < bytes.len() {
+                    match bytes[k] { b'(' => depth += 1, b')' => { depth -= 1; if depth == 0 { break; } } _ => {} }
+                    k += 1;
+                }
+                if k < bytes.len() {
+                    out.push((name.to_string(), split_args(&expr[j + 1..k])));
+                }
+            }
+        } else { i += 1; }
+    }
+    out
+}
+
+use std::collections::BTreeSet;
+
+fn expr_tainted(expr: &str, tainted: &BTreeSet<String>, funcs: &[FuncDef], depth: usize) -> bool {
+    if depth > 4 { return false; }
+    if SANITIZERS.iter().any(|s| expr.contains(s)) {
+        // sanitized unless taint also appears outside the sanitizer call:
+        // heuristic -- if the whole expr is / ends with the sanitizer call, clean.
+        let trimmed = expr.trim();
+        if SANITIZERS.iter().any(|s| trimmed.starts_with(s) || trimmed.contains(&format!("= {s}"))) {
+            return false;
+        }
+    }
+    if SOURCE_PATTERNS.iter().any(|s| expr.contains(s)) { return true; }
+    // tainted var / member (o.x taints o and o.x; check both forms)
+    for v in tainted {
+        if v.contains('.') {
+            if expr.contains(v.as_str()) { return true; }
+        } else if word_in(expr, v) {
+            return true;
+        }
+    }
+    // function calls: known function -> follow params into return expr;
+    // unknown passthrough (decodeURIComponent, .slice, String, JSON.parse...)
+    // -> tainted if any argument is tainted (already covered by var check
+    // above for direct vars; this covers nested source/call args).
+    for (name, args) in calls_in(expr) {
+        if let Some(f) = funcs.iter().find(|f| f.name == name) {
+            let mut inner: BTreeSet<String> = tainted.clone();
+            for (param, arg) in f.params.iter().zip(args.iter()) {
+                if expr_tainted(arg, tainted, funcs, depth + 1) {
+                    inner.insert(param.clone());
+                }
+            }
+            if f.returns.iter().any(|r| expr_tainted(r, &inner, funcs, depth + 1)) {
+                return true;
+            }
+        } else if args.iter().any(|a| expr_tainted(a, tainted, funcs, depth + 1)) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Parse an assignment statement. Returns (lhs_targets, rhs, compound).
+/// Handles `var/let/const x =`, `x +=`, `o.x =`, `a[i] =`,
+/// destructuring `const {a, b: c} =` / `const [x, y] =`.
+fn assignment(stmt: &str) -> Option<(Vec<String>, String, bool)> {
+    let bytes = stmt.as_bytes();
+    let mut eq = None;
+    let mut compound = false;
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'=' {
+            let next = bytes.get(i + 1);
+            if matches!(next, Some(b'=') | Some(b'>')) { i += 2; continue; }
+            if i > 0 && matches!(bytes[i - 1], b'!' | b'<' | b'>' | b'=') { i += 1; continue; }
+            compound = i > 0 && bytes[i - 1] == b'+';
+            eq = Some(i);
+            break;
+        }
+        i += 1;
+    }
+    let eq = eq?;
+    let mut lhs = stmt[..eq].trim().trim_end_matches('+').trim();
+    for kw in ["var ", "let ", "const "] {
+        if let Some(rest) = lhs.strip_prefix(kw) { lhs = rest.trim(); }
+    }
+    // drop leading statement noise (`; x`, `} x`, `else x`)
+    if !lhs.starts_with('{') && !lhs.starts_with('[') {
+      if let Some(pos) = lhs.rfind(|c| c == ';' || c == '{' || c == '}') {
+        lhs = lhs[pos + 1..].trim();
+        for kw in ["var ", "let ", "const "] {
+            if let Some(rest) = lhs.strip_prefix(kw) { lhs = rest.trim(); }
+        }
+      }
+    }
+    let rhs = stmt[eq + 1..].trim().trim_end_matches(';').trim().to_string();
+    if rhs.is_empty() { return None; }
+    // destructuring
+    if (lhs.starts_with('{') && lhs.ends_with('}')) || (lhs.starts_with('[') && lhs.ends_with(']')) {
+        let targets: Vec<String> = lhs[1..lhs.len() - 1].split(',')
+            .map(|p| p.split(':').last().unwrap_or("").split('=').next().unwrap_or("")
+                .trim().trim_start_matches("...").to_string())
+            .filter(|p| is_ident(p)).collect();
+        return if targets.is_empty() { None } else { Some((targets, rhs, compound)) };
+    }
+    // member / index assignment: o.x, a[0], a[i]
+    if let Some(dot) = lhs.rfind('.') {
+        let (obj, prop) = (&lhs[..dot], lhs[dot + 1..].trim());
+        let obj = obj.rsplit(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '$'))
+            .next().unwrap_or("");
+        if is_ident(obj) && is_ident(prop) {
+            return Some((vec![format!("{obj}.{prop}"), obj.to_string()], rhs, compound));
+        }
+        return None;
+    }
+    if lhs.ends_with(']') {
+        if let Some(open) = lhs.rfind('[') {
+            let obj = lhs[..open].rsplit(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '$'))
+                .next().unwrap_or("");
+            if is_ident(obj) {
+                return Some((vec![obj.to_string()], rhs, compound));
             }
         }
+        return None;
+    }
+    let lhs = lhs.rsplit(|c: char| c.is_whitespace() || c == ';' || c == ',').next()?.trim();
+    if is_ident(lhs) {
+        Some((vec![lhs.to_string()], rhs, compound))
+    } else { None }
+}
+
+/// Taint tracking within one script body + postMessage origin-check
+/// detection (CWE-346). Two passes: collect taint (incl. function
+/// param/return flow and closure captures), then scan sinks.
+pub fn taint_track(origin: &str, code: &str) -> Vec<DomFinding> {
+    let funcs = collect_functions(code);
+    // statements with line numbers (split lines on ';' heuristically)
+    let mut stmts: Vec<(usize, String)> = Vec::new();
+    for (idx, line) in code.lines().enumerate() {
+        for part in line.split(';') {
+            let part = part.trim();
+            if !part.is_empty() { stmts.push((idx + 1, part.to_string())); }
+        }
+    }
+    let mut tainted: BTreeSet<String> = BTreeSet::new();
+    // function params tainted at some call site (for sink-in-function)
+    let mut param_tainted: BTreeSet<(String, String)> = BTreeSet::new();
+    // iterate to fixpoint (closures may capture vars tainted later)
+    for _ in 0..4 {
+        let before = (tainted.len(), param_tainted.len());
+        for (_, stmt) in &stmts {
+            if let Some((targets, rhs, compound)) = assignment(stmt) {
+                // skip function-definition assignments (body handled via funcs)
+                if rhs.trim_start().starts_with("function") || rhs.contains("=>") {
+                    continue;
+                }
+                if expr_tainted(&rhs, &tainted, &funcs, 0) {
+                    for t in targets { tainted.insert(t); }
+                } else if !compound {
+                    for t in &targets { tainted.remove(t); }
+                }
+            }
+            // container mutation: a.push(x) / a.unshift(x) / o.set(k, x)
+            for (name, args) in calls_in(stmt) {
+                if matches!(name.as_str(), "push" | "unshift" | "add" | "set" | "append") {
+                    if args.iter().any(|a| expr_tainted(a, &tainted, &funcs, 0)) {
+                        if let Some(obj) = stmt.split(&format!(".{name}(")).next()
+                            .and_then(|b| b.rsplit(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '$')).next()) {
+                            if is_ident(obj) { tainted.insert(obj.to_string()); }
+                        }
+                    }
+                }
+                // call-site param taint for known functions
+                if let Some(f) = funcs.iter().find(|f| f.name == name) {
+                    for (param, arg) in f.params.iter().zip(args.iter()) {
+                        if expr_tainted(arg, &tainted, &funcs, 0) {
+                            param_tainted.insert((f.name.clone(), param.clone()));
+                        }
+                    }
+                }
+            }
+        }
+        if (tainted.len(), param_tainted.len()) == before { break; }
+    }
+
+    let mut findings = Vec::new();
+    for (idx, line) in code.lines().enumerate() {
         let has_sink = SINK_PATTERNS.iter().any(|s| line.contains(s))
             || ((line.contains("setTimeout(") || line.contains("setInterval("))
                 && (line.contains('"') || line.contains('\'')));
-        if has_sink {
-            let has_source = SOURCE_PATTERNS.iter().any(|s| line.contains(s));
-            let used: Vec<&String> = tainted.iter().filter(|v| word_in(line, v)).collect();
-            let (confidence, reason) = if has_source {
-                ("high", "source and sink on same line".to_string())
-            } else if !used.is_empty() {
-                ("high", format!("tainted variable(s) {used:?} reach sink (cross-line taint flow)"))
-            } else {
-                ("low", "sink only, no tracked taint reaches it here -- check manually".into())
-            };
-            findings.push(DomFinding {
-                script: origin.into(),
-                line: idx + 1,
-                code: line.trim().chars().take(200).collect(),
-                confidence: confidence.into(),
-                reason,
-            });
-        }
+        if !has_sink { continue; }
+        // which function (if any) encloses this line?
+        let line_off: usize = code.lines().take(idx).map(|l| l.len() + 1).sum();
+        let enclosing: Vec<&FuncDef> = funcs.iter()
+            .filter(|f| line_off >= f.start && line_off <= f.end).collect();
+        let sanitized = SANITIZERS.iter().any(|s| line.contains(s));
+        let has_source = SOURCE_PATTERNS.iter().any(|s| line.contains(s));
+        let used: Vec<&String> = tainted.iter()
+            .filter(|v| if v.contains('.') { line.contains(v.as_str()) } else { word_in(line, v) })
+            .collect();
+        let param_hit: Vec<String> = enclosing.iter().flat_map(|f| {
+            f.params.iter()
+                .filter(|p| param_tainted.contains(&(f.name.clone(), (*p).clone()))
+                    && word_in(line, p))
+                .map(|p| format!("{}({})", f.name, p)).collect::<Vec<_>>()
+        }).collect();
+        let closure_hit = !enclosing.is_empty() && !used.is_empty();
+        let (confidence, reason) = if sanitized && !has_source {
+            ("low", "sink value passes through a known sanitizer -- verify it is applied correctly".to_string())
+        } else if has_source {
+            ("high", "source and sink on same line".to_string())
+        } else if !param_hit.is_empty() {
+            ("high", format!("tainted argument flows into function parameter(s) {param_hit:?} reaching sink"))
+        } else if closure_hit {
+            ("high", format!("closure captures tainted variable(s) {used:?} reaching sink"))
+        } else if !used.is_empty() {
+            ("high", format!("tainted variable(s) {used:?} reach sink (concat/template/member/function flow tracked)"))
+        } else {
+            ("low", "sink only, no tracked taint reaches it here -- check manually".into())
+        };
+        findings.push(DomFinding {
+            script: origin.into(),
+            line: idx + 1,
+            code: line.trim().chars().take(200).collect(),
+            confidence: confidence.into(),
+            reason,
+        });
     }
     // postMessage handler using event.data without event.origin check
     let mut search = 0;
@@ -170,16 +499,17 @@ pub fn taint_track(origin: &str, code: &str) -> Vec<DomFinding> {
         let window_end = (start + 1000).min(code.len());
         let window = &code[start..window_end];
         if window.contains("message") {
-            // handler param: first identifier inside function(...) or (...) =>
-            let param = ["function", "=>"].iter().find_map(|_| {
-                let open = window.find('(')?;
-                // skip the addEventListener( paren: find handler paren after comma
-                let after_comma = window[open..].find(',')? + open;
-                let hopen = window[after_comma..].find('(')? + after_comma;
-                let hclose = window[hopen..].find(')')? + hopen;
-                let p = window[hopen + 1..hclose].split(',').next()?.trim().to_string();
-                if is_ident(&p) { Some(p) } else { None }
-            }).unwrap_or_else(|| "event".into());
+            let param = {
+                let open = window.find('(');
+                let p = open.and_then(|open| {
+                    let after_comma = window[open..].find(',')? + open;
+                    let hopen = window[after_comma..].find('(')? + after_comma;
+                    let hclose = window[hopen..].find(')')? + hopen;
+                    let p = window[hopen + 1..hclose].split(',').next()?.trim().to_string();
+                    if is_ident(&p) { Some(p) } else { None }
+                });
+                p.unwrap_or_else(|| "event".into())
+            };
             if window.contains(&format!("{param}.data"))
                 && !window.contains(&format!("{param}.origin"))
             {
@@ -268,14 +598,60 @@ pub fn static_scan_body(body: &str) -> Vec<DomFinding> {
     findings
 }
 
+
 #[cfg(test)]
 mod taint_tests {
     use super::*;
+    fn high(code: &str) -> Vec<DomFinding> {
+        taint_track("inline", code).into_iter().filter(|f| f.confidence == "high").collect()
+    }
     #[test]
     fn cross_line_and_postmessage() {
         let code = "var h = location.hash;\nvar x = h;\ndocument.getElementById('a').innerHTML = x;\nwindow.addEventListener('message', function(e){ el.innerHTML = e.data; });";
         let f = taint_track("inline", code);
-        assert!(f.iter().any(|x| x.confidence == "high" && x.reason.contains("cross-line")), "{f:?}");
+        assert!(f.iter().any(|x| x.confidence == "high"), "{f:?}");
         assert!(f.iter().any(|x| x.reason.contains("CWE-346")), "{f:?}");
+    }
+    #[test]
+    fn function_param_return_and_sink() {
+        // return flow
+        let code = "function wrap(v){ return '<b>' + v + '</b>'; }\nvar out = wrap(location.hash);\nel.innerHTML = out;";
+        assert!(!high(code).is_empty(), "{:?}", taint_track("i", code));
+        // param -> sink inside function, tainted at call site
+        let code2 = "function show(v){ el.innerHTML = v; }\nshow(location.search);";
+        let f = high(code2);
+        assert!(f.iter().any(|x| x.reason.contains("parameter")), "{f:?}");
+        // clean call site stays low
+        let code3 = "function show(v){ el.innerHTML = v; }\nshow('hello');";
+        assert!(high(code3).is_empty(), "{:?}", taint_track("i", code3));
+        // arrow function return
+        let code4 = "const id = (v) => v;\nvar y = id(location.hash);\nel.innerHTML = y;";
+        assert!(!high(code4).is_empty());
+    }
+    #[test]
+    fn closure_template_concat() {
+        let code = "function render(){ el.innerHTML = `<p>${msg}</p>`; }\nvar msg = 'x' + location.hash;\nrender();";
+        let f = high(code);
+        assert!(f.iter().any(|x| x.reason.contains("closure")), "{f:?}");
+        let code2 = "var a = location.hash;\nvar b = 'pre';\nb += a;\nel.innerHTML = b;";
+        assert!(!high(code2).is_empty());
+    }
+    #[test]
+    fn array_object_destructuring() {
+        let code = "var o = {};\no.name = location.hash;\nel.innerHTML = o.name;";
+        assert!(!high(code).is_empty(), "{:?}", taint_track("i", code));
+        let code2 = "var a = [];\na.push(location.search);\nvar first = a[0];\nel.innerHTML = first;";
+        assert!(!high(code2).is_empty(), "{:?}", taint_track("i", code2));
+        let code3 = "var o = {v: location.hash};\nconst {v} = o;\nel.innerHTML = v;";
+        assert!(!high(code3).is_empty(), "{:?}", taint_track("i", code3));
+        let code4 = "var a = [location.hash];\nconst [x] = a;\nel.innerHTML = x;";
+        assert!(!high(code4).is_empty());
+    }
+    #[test]
+    fn sanitizer_and_clean_reassignment() {
+        let code = "var h = location.hash;\nvar safe = DOMPurify.sanitize(h);\nel.innerHTML = safe;";
+        assert!(high(code).is_empty(), "{:?}", taint_track("i", code));
+        let code2 = "var h = location.hash;\nh = 'constant';\nel.innerHTML = h;";
+        assert!(high(code2).is_empty(), "{:?}", taint_track("i", code2));
     }
 }

@@ -1,6 +1,8 @@
 //! Same-origin spider (ZAP-style): robots.txt/sitemap seeding, link+form
 //! discovery, JS endpoint mining (fetch/axios/ajax/XHR/API paths),
-//! concurrent per-level fetching. No JS rendering.
+//! concurrent per-level fetching. With `--render`, each page is also
+//! loaded in headless Chrome and links/forms are collected from the
+//! post-JS DOM (SPA routes, JS-injected forms).
 
 use serde::Serialize;
 use std::collections::BTreeSet;
@@ -23,6 +25,17 @@ pub struct CrawlReport {
     pub forms_found: Vec<Form>,
     pub in_scope_urls: Vec<String>,
     pub js_endpoints: Vec<String>,
+    /// Pages successfully JS-rendered (--render)
+    pub rendered_pages: usize,
+    /// Why rendering was skipped/partial, if applicable
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub render_note: Option<String>,
+}
+
+/// Headless-Chrome rendering options for `crawl --render`.
+pub struct RenderOpts {
+    pub chrome_path: Option<String>,
+    pub timeout: std::time::Duration,
 }
 
 fn normalize(u: &Url) -> String {
@@ -130,10 +143,12 @@ pub struct Fetcher<'a> {
     pub client: &'a reqwest::Client,
     pub cookie: Option<&'a str>,
     pub headers: &'a [String],
+    pub rate_limiter: Option<std::sync::Arc<crate::ratelimit::RateLimiter>>,
 }
 
 impl Fetcher<'_> {
     pub async fn get(&self, url: &Url) -> Option<(u16, String, Vec<(String, String)>)> {
+        if let Some(rl) = &self.rate_limiter { rl.wait().await; }
         let mut req = self.client.get(url.clone());
         if let Some(c) = self.cookie {
             req = req.header("Cookie", c);
@@ -198,9 +213,31 @@ async fn seeds(f: &Fetcher<'_>, start: &Url) -> Vec<Url> {
     out
 }
 
+#[allow(dead_code)]
 pub async fn crawl(f: &Fetcher<'_>, start: &Url, max_pages: usize) -> CrawlReport {
+    crawl_render(f, start, max_pages, None).await
+}
+
+pub async fn crawl_render(
+    f: &Fetcher<'_>, start: &Url, max_pages: usize, render: Option<RenderOpts>,
+) -> CrawlReport {
     let host = start.host_str().unwrap_or("").to_string();
     let mut report = CrawlReport::default();
+    let verifier = match &render {
+        Some(opts) => match crate::verify::Verifier::launch(
+            opts.chrome_path.as_deref(), opts.timeout).await {
+            Ok(v) => {
+                eprintln!("rendering pages in headless Chrome ({})...", v.chrome_path.display());
+                Some(v)
+            }
+            Err(e) => {
+                report.render_note = Some(format!("--render skipped: {e}"));
+                eprintln!("warning: --render skipped: {e}");
+                None
+            }
+        },
+        None => None,
+    };
     let mut seen: BTreeSet<String> = BTreeSet::new();
     let mut js_endpoints: BTreeSet<String> = BTreeSet::new();
     let mut level: Vec<Url> = vec![start.clone()];
@@ -211,7 +248,9 @@ pub async fn crawl(f: &Fetcher<'_>, start: &Url, max_pages: usize) -> CrawlRepor
     }
     while !level.is_empty() && seen.len() < max_pages {
         level.retain(|u| !seen.contains(&normalize(u)));
-        level.dedup_by(|a, b| normalize(a) == normalize(b));
+        // full dedup (rendered DOM repeats static links non-adjacently)
+        let mut uniq = BTreeSet::new();
+        level.retain(|u| uniq.insert(normalize(u)));
         level.truncate(max_pages - seen.len());
         if level.is_empty() {
             break;
@@ -223,22 +262,39 @@ pub async fn crawl(f: &Fetcher<'_>, start: &Url, max_pages: usize) -> CrawlRepor
             let client = f.client.clone();
             let cookie = f.cookie.map(|s| s.to_string());
             let headers: Vec<String> = f.headers.to_vec();
+            let rate_limiter = f.rate_limiter.clone();
             set.spawn(async move {
-                let fetcher = Fetcher { client: &client, cookie: cookie.as_deref(), headers: &headers };
+                let fetcher = Fetcher { client: &client, cookie: cookie.as_deref(), headers: &headers, rate_limiter };
                 let res = fetcher.get(&u).await;
                 (u, res)
             });
         }
         let mut next: Vec<Url> = Vec::new();
+        let mut fetched: Vec<(Url, u16, String)> = Vec::new();
         while let Some(joined) = set.join_next().await {
             let Ok((url, Some((code, body, headers)))) = joined else { continue };
             let is_html = headers.iter().any(|(k, v)| {
                 k.eq_ignore_ascii_case("content-type") && v.contains("text/html")
             }) || body.to_ascii_lowercase().contains("<html");
-            if !is_html {
-                continue;
+            if is_html {
+                fetched.push((url, code, body));
             }
+        }
+        for (url, code, mut body) in fetched {
             report.pages_visited.push(Page { url: url.to_string(), status: code });
+            // JS rendering: merge post-JS DOM into what we extract from
+            if let (Some(v), Some(opts)) = (&verifier, &render) {
+                match v.render_page(url.as_str(), f.cookie, f.headers, opts.timeout).await {
+                    Ok(rendered) => {
+                        report.rendered_pages += 1;
+                        body.push_str("\n<!-- xssferret rendered DOM -->\n");
+                        body.push_str(&rendered);
+                    }
+                    Err(e) => {
+                        report.render_note = Some(format!("render failed for {url}: {e}"));
+                    }
+                }
+            }
             for link in extract_links(&body) {
                 if let Ok(abs) = url.join(&link) {
                     if abs.host_str() == Some(&host) && !seen.contains(&normalize(&abs)) {
@@ -264,6 +320,7 @@ pub async fn crawl(f: &Fetcher<'_>, start: &Url, max_pages: usize) -> CrawlRepor
         }
         level = next;
     }
+    if let Some(v) = verifier { v.close().await; }
     report.in_scope_urls = seen.into_iter().collect();
     report.js_endpoints = js_endpoints.into_iter().collect();
     report
