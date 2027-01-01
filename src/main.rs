@@ -13,6 +13,7 @@ mod dom;
 mod waf;
 mod payloads;
 mod ratelimit;
+mod ui;
 mod verify;
 
 use anyhow::{Context as _, Result};
@@ -24,10 +25,35 @@ use std::time::Duration;
 use url::Url;
 
 #[derive(Parser)]
-#[command(name = "xssferret", version, about = "Rust XSS scanner (authorized testing only)")]
+#[command(name = "xssferret", version,
+    about = "Rust XSS scanner (authorized testing only)",
+    after_help = "Author: Sunjid Ahmed\nGitHub: https://github.com/r00tsunjid")]
 struct Cli {
+    /// Disable the startup banner
+    #[arg(long, global = true)]
+    no_banner: bool,
+    /// Color output: auto (TTY only, honors NO_COLOR) | always | never
+    #[arg(long, global = true, value_enum, default_value_t = ColorArg::Auto)]
+    color: ColorArg,
     #[command(subcommand)]
     cmd: Cmd,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum ColorArg {
+    Auto,
+    Always,
+    Never,
+}
+
+impl From<ColorArg> for ui::ColorChoice {
+    fn from(c: ColorArg) -> Self {
+        match c {
+            ColorArg::Auto => ui::ColorChoice::Auto,
+            ColorArg::Always => ui::ColorChoice::Always,
+            ColorArg::Never => ui::ColorChoice::Never,
+        }
+    }
 }
 
 #[derive(Subcommand)]
@@ -802,7 +828,7 @@ async fn verify_findings(targets: &mut [UrlReport], args: &ScanArgs) {
     let verifier = match verify::Verifier::launch(args.chrome_path.as_deref(), timeout).await {
         Ok(mut v) => { v.set_rate_limiter(args.rate_limiter.clone()); v }
         Err(e) => {
-            eprintln!("warning: --verify skipped: {e}");
+            eprintln!("{} --verify skipped: {e}", ui::e_tag("warn"));
             for t in targets.iter_mut() {
                 for f in t.findings.iter_mut() {
                     if f.status == "reflected_unencoded" || f.status == "stored_unencoded" {
@@ -815,14 +841,14 @@ async fn verify_findings(targets: &mut [UrlReport], args: &ScanArgs) {
         }
     };
     eprintln!(
-        "verifying findings in headless Chrome ({})...",
-        verifier.chrome_path.display()
+        "{} verifying findings in headless Chrome ({})...",
+        ui::e_tag("*"), verifier.chrome_path.display()
     );
     if args.dynamic_dom {
         for t in targets.iter_mut() {
             match verifier.dynamic_dom_scan(&t.url, timeout).await {
                 Ok(hits) => t.dom_dynamic_hits = hits,
-                Err(e) => eprintln!("warning: dynamic DOM scan skipped for {}: {e}", t.url),
+                Err(e) => eprintln!("{} dynamic DOM scan skipped for {}: {e}", ui::e_tag("warn"), t.url),
             }
         }
     }
@@ -864,13 +890,15 @@ async fn verify_findings(targets: &mut [UrlReport], args: &ScanArgs) {
     verifier.close().await;
 }
 
-fn print_text(report: &Report) -> String {
+fn print_text(report: &Report, color: bool) -> String {
+    // ANSI only when the report lands on a TTY stdout (never in files)
+    let paint = |code: &str, text: &str| ui::paint_if(color, code, text);
     let mut s = String::new();
-    s.push_str(&format!("xssferret v{}\n", report.version));
+    s.push_str(&format!("{} {}\n", paint("1;36", "xssferret"), paint("1;32", &format!("v{}", report.version))));
     if let Some(d) = &report.domain {
         s.push_str(&format!(
-            "Domain sweep: {} | discovered={} crawled={} rendered={} forms={} js_endpoints={} wayback={} common_paths={} params_discovered={} scan_targets={} (POST forms={})\n",
-            d.target, d.discovered_urls, d.crawled_pages, d.rendered_pages,
+            "{} Domain sweep: {} | discovered={} crawled={} rendered={} forms={} js_endpoints={} wayback={} common_paths={} params_discovered={} scan_targets={} (POST forms={})\n",
+            paint("1;36", "[*]"), d.target, d.discovered_urls, d.crawled_pages, d.rendered_pages,
             d.forms_found, d.js_endpoints, d.wayback_urls,
             d.common_paths_found.len(), d.params_discovered.len(),
             d.scan_targets, d.post_form_targets));
@@ -878,27 +906,29 @@ fn print_text(report: &Report) -> String {
             s.push_str(&format!("    urls: {} saved to {f}{}\n", d.urls_saved,
                 if d.urls_only { " (--urls-only: no scanning)" } else { "" }));
         }
-        for n in &d.notes { s.push_str(&format!("    note: {n}\n")); }
+        for n in &d.notes { s.push_str(&format!("    {} {}\n", paint("2", "note:"), paint("2", n))); }
     }
     for t in &report.targets {
-        s.push_str(&format!("\n[*] {} (HTTP {})\n", t.url, t.status_code.map(|c| c.to_string()).unwrap_or_else(|| "-".into())));
+        s.push_str(&format!("\n{} {} (HTTP {})\n", paint("1;36", "[*]"), paint("1", &t.url), t.status_code.map(|c| c.to_string()).unwrap_or_else(|| "-".into())));
         if let Some(w) = &t.waf_hint {
-            s.push_str(&format!("    WAF hint: {w} (expect filtering; try --encoders)\n"));
+            s.push_str(&format!("    {} WAF hint: {w} (expect filtering; try --encoders)\n", paint("1;33", "[warn]")));
         }
         if let Some(e) = &t.error {
-            s.push_str(&format!("    ! {e}\n"));
+            s.push_str(&format!("    {} {}\n", paint("1;31", "[!]"), paint("31", e)));
         }
         if t.findings.is_empty() && t.error.is_none() {
-            s.push_str("    no reflection found\n");
+            s.push_str(&format!("    {} no reflection found\n", paint("1;32", "[OK]")));
         }
         for f in &t.findings {
-            let mark = if f.status == "reflected_unencoded" || f.status == "stored_unencoded" { "[VULN]" } else { "[info]" };
+            let vuln = f.status == "reflected_unencoded" || f.status == "stored_unencoded";
+            let mark = if vuln { paint("1;31", "[VULN]") } else { paint("1;36", "[info]") };
             s.push_str(&format!(
                 "    {mark} param={} context={} surviving=[{}] status={}\n",
-                f.parameter, f.context, f.surviving_chars, f.status
+                paint("1", &f.parameter), f.context, f.surviving_chars,
+                if vuln { paint("1;31", &f.status) } else { paint("36", &f.status) }
             ));
             if let Some(p) = &f.payload {
-                s.push_str(&format!("           payload: {p}\n"));
+                s.push_str(&format!("           payload: {}\n", paint("33", p)));
             }
             if f.contexts.len() > 1 {
                 s.push_str(&format!("           contexts: {}\n", f.contexts.join(", ")));
@@ -912,24 +942,24 @@ fn print_text(report: &Report) -> String {
             if !f.char_status.is_empty() {
                 let cs: Vec<String> = f.char_status.iter().map(|(c, st)| format!("{c}:{st}")).collect();
                 s.push_str(&format!("           char survival: {}{}\n", cs.join(" "),
-                    if f.likely_exploitable { "  <- LIKELY EXPLOITABLE" } else { "" }));
+                    if f.likely_exploitable { paint("1;31", "  <- LIKELY EXPLOITABLE") } else { String::new() }));
             }
             match f.verified {
-                Some(true) => s.push_str("           verified: true (executed in headless Chrome)\n"),
-                Some(false) => s.push_str("           verified: false (did not execute in headless Chrome)\n"),
+                Some(true) => s.push_str(&format!("           {} verified: true (executed in headless Chrome)\n", paint("1;32", "[OK]"))),
+                Some(false) => s.push_str(&format!("           {} verified: false (did not execute in headless Chrome)\n", paint("1;33", "[warn]"))),
                 None => {
                     if let Some(note) = &f.verify_note {
-                        s.push_str(&format!("           verified: skipped ({note})\n"));
+                        s.push_str(&format!("           {} verified: skipped ({note})\n", paint("2", "[info]")));
                     }
                 }
             }
-            s.push_str(&format!("           ...{}...\n", f.snippet));
+            s.push_str(&format!("           {}\n", paint("2", &format!("...{}...", f.snippet))));
         }
         let sinks: Vec<_> = t.dom_hits.iter().filter(|h| h.kind == "sink").collect();
         let sources: Vec<_> = t.dom_hits.iter().filter(|h| h.kind == "source").collect();
         if !sinks.is_empty() || !sources.is_empty() {
             s.push_str(&format!(
-                "    DOM grep: {} sink pattern(s), {} source pattern(s) — triage manually\n",
+                "    {} DOM grep: {} sink pattern(s), {} source pattern(s) — triage manually\n", paint("1;36", "[info]"),
                 sinks.len(),
                 sources.len()
             ));
@@ -938,10 +968,10 @@ fn print_text(report: &Report) -> String {
             }
         }
         for d in t.dom_findings.iter().filter(|d| d.confidence == "high") {
-            s.push_str(&format!("    [DOM-HIGH] {}:{} {} -- {}\n", d.script, d.line, d.code, d.reason));
+            s.push_str(&format!("    {} {}:{} {} -- {}\n", paint("1;31", "[DOM-HIGH]"), d.script, d.line, d.code, d.reason));
         }
         for h in &t.dom_dynamic_hits {
-            s.push_str(&format!("    [DOM-CONFIRMED] canary reached {} via {}: {}\n", h.sink, h.entry_point, h.snippet));
+            s.push_str(&format!("    {} canary reached {} via {}: {}\n", paint("1;31", "[DOM-CONFIRMED]"), h.sink, h.entry_point, h.snippet));
         }
         for h in &t.header_reflections {
             s.push_str(&format!("    header {}: reflected_directly={}\n", h.header, h.reflected_directly));
@@ -950,9 +980,16 @@ fn print_text(report: &Report) -> String {
             s.push_str("    blind payloads generated (see JSON report / payloads command)\n");
         }
     }
-    s.push_str("\nSummary:");
+    s.push_str(&format!("\n{}:", paint("1;36", "Summary")));
     for (k, v) in &report.summary {
-        s.push_str(&format!(" {k}={v}"));
+        let kv = format!("{k}={v}");
+        let kv = match k.as_str() {
+            "reflected_unencoded" | "stored_unencoded" | "dom_high" | "dom_confirmed" if *v > 0 =>
+                paint("1;31", &kv),
+            "verified" if *v > 0 => paint("1;32", &kv),
+            _ => kv,
+        };
+        s.push_str(&format!(" {kv}"));
     }
     s.push('\n');
     s
@@ -1025,11 +1062,11 @@ fn html_report(report: &Report) -> String {
 fn output_report(report: &Report, format: &Format, output: &Option<String>) -> Result<()> {
     let out = match format {
         Format::Json => serde_json::to_string_pretty(report)?,
-        Format::Text => print_text(report),
+        Format::Text => print_text(report, output.is_none() && ui::stdout_color()),
         Format::Html => html_report(report),
     };
     match output {
-        Some(path) => { std::fs::write(path, &out)?; eprintln!("report written to {path}"); }
+        Some(path) => { std::fs::write(path, &out)?; eprintln!("{} report written to {path}", ui::e_tag("OK")); }
         None => println!("{out}"),
     }
     Ok(())
@@ -1052,7 +1089,7 @@ async fn run_scan(client: &reqwest::Client, urls: Vec<String>, args: &ScanArgs,
         while let Some(j) = set.join_next().await {
             if let Ok(x) = j {
                 if args.progress {
-                    eprintln!("[scan {}/{}] {}", indexed.len() + 1, urls.len(), x.1.url);
+                    eprintln!("{} {} {}", ui::e_step(&format!("scan {}/{}", indexed.len() + 1, urls.len())), ui::progress_bar(indexed.len() + 1, urls.len(), 20), x.1.url);
                 }
                 indexed.push(x);
             }
@@ -1061,7 +1098,7 @@ async fn run_scan(client: &reqwest::Client, urls: Vec<String>, args: &ScanArgs,
         targets = indexed.into_iter().map(|(_, t)| t).collect();
     } else {
         for (i, u) in urls.iter().enumerate() {
-            if args.progress { eprintln!("[scan {}/{}] {u}", i + 1, urls.len()); }
+            if args.progress { eprintln!("{} {} {u}", ui::e_step(&format!("scan {}/{}", i + 1, urls.len())), ui::progress_bar(i + 1, urls.len(), 20)); }
             targets.push(scan_url(client, u, args).await);
         }
     }
@@ -1117,8 +1154,8 @@ fn stored_autodiscover(scan: &mut ScanArgs, crawl: &crawler::CrawlReport) {
         pool.extend(crawl.in_scope_urls.iter().cloned());
         scan.stored_urls = domain::stored_candidate_pages(&pool, 10);
         if !scan.stored_urls.is_empty() {
-            eprintln!("[stored] auto-discovered {} listing/admin check page(s): {:?}",
-                scan.stored_urls.len(), scan.stored_urls);
+            eprintln!("{} auto-discovered {} listing/admin check page(s): {:?}",
+                ui::e_tag("stored"), scan.stored_urls.len(), scan.stored_urls);
         }
     }
 }
@@ -1178,7 +1215,7 @@ fn save_domain_urls(args: &DomainArgs, drep: &mut domain::DomainReport,
     let n = write_urls_file(&args.urls_out, urls)?;
     drep.urls_file = Some(args.urls_out.clone());
     drep.urls_saved = n;
-    eprintln!("    urls: {n} discovered URL(s) saved to {}", args.urls_out);
+    eprintln!("    {} {n} discovered URL(s) saved to {}", ui::e_tag("OK"), args.urls_out);
     Ok(())
 }
 
@@ -1193,33 +1230,33 @@ async fn run_domain(args: DomainArgs) -> Result<()> {
         &args.payload, &args.payload_file, &args.payload_template,
         args.blind.as_deref())?;
     if !custom_payloads.is_empty() {
-        eprintln!("custom payloads: {} loaded (tried before built-ins)", custom_payloads.len());
+        eprintln!("{} custom payloads: {} loaded (tried before built-ins)", ui::e_tag("*"), custom_payloads.len());
     }
     let mut drep = domain::DomainReport { target: start.to_string(),
         urls_only: args.urls_only, ..Default::default() };
-    eprintln!("=== xssferret domain: {start} ===");
+    eprintln!("{} {} {start}", ui::e_cyan("==="), ui::e_bold("xssferret domain:"));
 
     // 1) Wayback CDX archive URLs (seeds)
     let mut seeds: Vec<Url> = Vec::new();
     if !args.no_wayback {
-        eprintln!("[1/5] wayback CDX archive URLs...");
+        eprintln!("{} wayback CDX archive URLs...", ui::e_step("1/5"));
         let (wb, note) = domain::wayback_urls(&client, &start, args.include_subdomains, 5000, &rate_limiter).await;
         drep.wayback_urls = wb.len();
-        if let Some(n) = note { drep.notes.push(n.clone()); eprintln!("    note: {n}"); }
-        eprintln!("    {} archived URL(s)", wb.len());
+        if let Some(n) = note { drep.notes.push(n.clone()); eprintln!("    {}", ui::e_dim(&format!("note: {n}"))); }
+        eprintln!("    {} {} archived URL(s)", ui::e_tag("OK"), wb.len());
         seeds.extend(wb.iter().filter_map(|u| Url::parse(u).ok()));
     }
     // 2) Common-path probing (seeds)
     if !args.no_common_paths {
-        eprintln!("[2/5] probing {} common paths...", domain::COMMON_PATHS.len());
+        eprintln!("{} probing {} common paths...", ui::e_step("2/5"), domain::COMMON_PATHS.len());
         let found = domain::probe_common_paths(&fetcher, &start).await;
-        eprintln!("    {} path(s) exist (non-404)", found.len());
+        eprintln!("    {} {} path(s) exist (non-404)", ui::e_tag("OK"), found.len());
         drep.common_paths_found = found.clone();
         seeds.extend(found.iter().filter_map(|u| Url::parse(u).ok()));
     }
     // 3) Deep crawl (robots/sitemap + links + forms + JS mining [+render])
-    eprintln!("[3/5] crawling (max {} pages, depth {}, subdomains={})...",
-        args.max_pages, args.depth, args.include_subdomains);
+    eprintln!("{} crawling (max {} pages, depth {}, subdomains={})...",
+        ui::e_step("3/5"), args.max_pages, args.depth, args.include_subdomains);
     let render_opts = (args.render || args.render_interact).then(|| crawler::RenderOpts {
         chrome_path: args.chrome_path.clone(),
         timeout: Duration::from_secs(args.timeout),
@@ -1237,7 +1274,7 @@ async fn run_domain(args: DomainArgs) -> Result<()> {
     drep.rendered_pages = crawl.rendered_pages;
     drep.forms_found = crawl.forms_found.len();
     drep.js_endpoints = crawl.js_endpoints.len();
-    eprintln!("    {} pages ({} rendered), {} forms, {} JS endpoints, {} discovered URLs",
+    eprintln!("    {} {} pages ({} rendered), {} forms, {} JS endpoints, {} discovered URLs", ui::e_tag("OK"),
         drep.crawled_pages, drep.rendered_pages, drep.forms_found,
         drep.js_endpoints, crawl.discovered_urls.len());
 
@@ -1259,15 +1296,15 @@ async fn run_domain(args: DomainArgs) -> Result<()> {
     // 4) Parameter discovery on discovered paths
     let mut param_targets: Vec<String> = Vec::new();
     if args.urls_only {
-        eprintln!("[4/5] parameter discovery skipped (--urls-only)");
+        eprintln!("{} parameter discovery skipped (--urls-only)", ui::e_step("4/5"));
     } else if !args.no_param_discovery {
-        eprintln!("[4/5] parameter discovery ({} common params per path)...", domain::COMMON_PARAMS.len());
+        eprintln!("{} parameter discovery ({} common params per path)...", ui::e_step("4/5"), domain::COMMON_PARAMS.len());
         let (targets, found) = domain::discover_params(&fetcher, &all_urls, 60).await;
-        eprintln!("    {} reflecting parameter(s) discovered", found.len());
+        eprintln!("    {} {} reflecting parameter(s) discovered", ui::e_tag("OK"), found.len());
         drep.params_discovered = found;
         param_targets = targets;
     } else {
-        eprintln!("[4/5] parameter discovery skipped");
+        eprintln!("{} parameter discovery skipped", ui::e_step("4/5"));
     }
 
     // Assemble scan targets: every param'd URL + form targets + DOM pages
@@ -1300,7 +1337,8 @@ async fn run_domain(args: DomainArgs) -> Result<()> {
         drep.scan_targets = 0;
         drep.post_form_targets = 0;
         drep.notes.push("--urls-only: URLs fetched and saved, no scanning performed".into());
-        eprintln!("[5/5] --urls-only: skipping scan. Reuse with: xssferret scan --list {}",
+        eprintln!("{} --urls-only: skipping scan. Reuse with: xssferret scan --list {}",
+            ui::e_step("5/5"),
             if args.no_urls_out { "<urls file>" } else { &args.urls_out });
         let report = Report { tool: "xssferret", version: env!("CARGO_PKG_VERSION"),
             targets: Vec::new(),
@@ -1337,8 +1375,8 @@ async fn run_domain(args: DomainArgs) -> Result<()> {
     drep.stored_check_pages = scan.stored_urls.clone();
 
     // 5) Test everything: GET targets, then POST forms
-    eprintln!("[5/5] scanning {} target(s) ({} POST forms) + DOM...",
-        drep.scan_targets, drep.post_form_targets);
+    eprintln!("{} scanning {} target(s) ({} POST forms) + DOM...",
+        ui::e_step("5/5"), drep.scan_targets, drep.post_form_targets);
     let mut report = run_scan(&client, get_targets, &scan, Some(crawl)).await?;
     if !post_targets.is_empty() {
         let mut post_scan = scan.clone();
@@ -1358,7 +1396,34 @@ async fn run_domain(args: DomainArgs) -> Result<()> {
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    // Banner before clap handles --help/--version (clap prints + exits
+    // inside parse()); honor --no-banner / --color / NO_COLOR from argv.
+    let argv: Vec<String> = std::env::args().collect();
+    let no_banner = argv.iter().any(|a| a == "--no-banner");
+    if let Some(pos) = argv.iter().position(|a| a == "--color") {
+        if let Some(v) = argv.get(pos + 1) {
+            ui::init(match v.as_str() {
+                "always" => ui::ColorChoice::Always,
+                "never" => ui::ColorChoice::Never,
+                _ => ui::ColorChoice::Auto,
+            });
+        }
+    }
+    if argv.iter().any(|a| a == "--color=always") {
+        ui::init(ui::ColorChoice::Always);
+    } else if argv.iter().any(|a| a == "--color=never") {
+        ui::init(ui::ColorChoice::Never);
+    }
+    let help_or_version = argv.iter().skip(1)
+        .any(|a| matches!(a.as_str(), "-h" | "--help" | "-V" | "--version"));
+    if help_or_version {
+        ui::print_help_banner(no_banner);
+    }
     let cli = Cli::parse();
+    ui::init(cli.color.into());
+    if !help_or_version {
+        ui::print_startup_banner(cli.no_banner);
+    }
     match cli.cmd {
         Cmd::Crawl { url, max_pages, cookie, headers, timeout, render, render_interact, depth, include_subdomains, chrome_path, rate_limit, format, output, urls_out, no_urls_out, urls_only } => {
             let client = make_client(timeout)?;
@@ -1370,7 +1435,7 @@ async fn main() -> Result<()> {
             let crawl = crawler::crawl_opts(&fetcher, &start, crawler::CrawlOpts {
                 max_pages, max_depth: depth, include_subdomains,
                 render: render_opts, extra_seeds: Vec::new(), progress: false }).await;
-            if let Some(note) = &crawl.render_note { eprintln!("note: {note}"); }
+            if let Some(note) = &crawl.render_note { eprintln!("{}", ui::e_dim(&format!("note: {note}"))); }
             if !no_urls_out {
                 let mut urls: Vec<String> = vec![start.to_string()];
                 urls.extend(crawl.discovered_urls.iter().cloned());
@@ -1381,7 +1446,7 @@ async fn main() -> Result<()> {
                     if let Ok(abs) = start.join(ep) { urls.push(abs.to_string()); }
                 }
                 let n = write_urls_file(&urls_out, urls)?;
-                eprintln!("urls: {n} discovered URL(s) saved to {urls_out}{}",
+                eprintln!("{} urls: {n} discovered URL(s) saved to {urls_out}{}", ui::e_tag("OK"),
                     if urls_only { " (--urls-only)" } else { "" });
             }
             match format {
@@ -1390,14 +1455,14 @@ async fn main() -> Result<()> {
                     match &output { Some(p) => std::fs::write(p, out)?, None => println!("{out}") }
                 }
                 _ => {
-                    println!("[+] {} pages ({} rendered), {} forms, {} JS-mined endpoints",
+                    println!("{} {} pages ({} rendered), {} forms, {} JS-mined endpoints", ui::tag("+"),
                         crawl.pages_visited.len(), crawl.rendered_pages,
                         crawl.forms_found.len(), crawl.js_endpoints.len());
                     for f in &crawl.forms_found {
-                        println!("    form -> {}  fields={:?}", f.action, f.fields);
+                        println!("    {} form -> {}  fields={:?}", ui::cyan("->"), f.action, f.fields);
                     }
                     for e in crawl.js_endpoints.iter().take(30) {
-                        println!("    js endpoint -> {e}");
+                        println!("    {} js endpoint -> {e}", ui::cyan("->"));
                     }
                     for u in &crawl.in_scope_urls { println!("    {u}"); }
                 }
@@ -1432,9 +1497,9 @@ async fn main() -> Result<()> {
         }
         Cmd::Blind { callback, label } => {
             let set = blind::generate(&callback, &label);
-            println!("[+] token: {} (saved to {} for hit lookup)", set.token, set.token_db);
+            println!("{} token: {} (saved to {} for hit lookup)", ui::tag("+"), ui::bold(&set.token), set.token_db);
             for p in &set.payloads { println!("    {p}"); }
-            println!("[+] also try placing payloads in headers: {:?}", set.also_try_in_headers);
+            println!("{} also try placing payloads in headers: {:?}", ui::tag("+"), set.also_try_in_headers);
             Ok(())
         }
         Cmd::Listen { host, port, webhook, tunnel } => blind::listen(&host, port, webhook, tunnel).await,
@@ -1446,7 +1511,7 @@ async fn main() -> Result<()> {
             scan.rate_limiter = ratelimit::RateLimiter::new(scan.rate_limit);
             let client = make_client(scan.timeout)?;
             let start = Url::parse(&url).context("bad URL")?;
-            println!("=== [1/2] crawl ===");
+            println!("{} {} crawl {}", ui::cyan("==="), ui::cyan("[1/2]"), ui::cyan("==="));
             let fetcher = crawler::Fetcher { client: &client, cookie: scan.cookie.as_deref(),
                 headers: &scan.headers, rate_limiter: scan.rate_limiter.clone() };
             let render_opts = (scan.render || scan.render_interact).then(|| crawler::RenderOpts {
@@ -1456,7 +1521,7 @@ async fn main() -> Result<()> {
             let crawl = crawler::crawl_opts(&fetcher, &start, crawler::CrawlOpts {
                 max_pages, render: render_opts, progress: true, ..Default::default() }).await;
             stored_autodiscover(&mut scan, &crawl);
-            println!("[+] {} pages ({} rendered), {} forms, {} JS endpoints",
+            println!("{} {} pages ({} rendered), {} forms, {} JS endpoints", ui::tag("+"),
                 crawl.pages_visited.len(), crawl.rendered_pages,
                 crawl.forms_found.len(), crawl.js_endpoints.len());
             let mut candidates: Vec<String> = vec![url.clone()];
@@ -1470,7 +1535,7 @@ async fn main() -> Result<()> {
             }
             scan.progress = true;
             candidates.truncate(max_scan_targets.max(1));
-            println!("=== [2/2] scan {} target(s) + DOM ===", candidates.len());
+            println!("{} {} scan {} target(s) + DOM {}", ui::cyan("==="), ui::cyan("[2/2]"), candidates.len(), ui::cyan("==="));
             let report = run_scan(&client, candidates, &scan, Some(crawl)).await?;
             output_report(&report, &scan.format, &scan.output)
         }
@@ -1547,8 +1612,8 @@ async fn main() -> Result<()> {
                 &args.payload, &args.payload_file, &args.payload_template,
                 args.blind.as_deref())?;
             if !args.custom_payloads.is_empty() {
-                eprintln!("custom payloads: {} loaded (tried before built-ins)",
-                    args.custom_payloads.len());
+                eprintln!("{} custom payloads: {} loaded (tried before built-ins)",
+                    ui::e_tag("*"), args.custom_payloads.len());
             }
             args.rate_limiter = ratelimit::RateLimiter::new(args.rate_limit);
             let mut urls: Vec<String> = Vec::new();
@@ -1576,7 +1641,7 @@ async fn main() -> Result<()> {
             let client = make_client(args.timeout)?;
             if args.stored && args.stored_urls.is_empty() {
                 if let Some(first) = urls.first().and_then(|u| Url::parse(u).ok()) {
-                    eprintln!("[stored] auto-discovering listing/admin pages from crawl...");
+                    eprintln!("{} auto-discovering listing/admin pages from crawl...", ui::e_tag("stored"));
                     let fetcher = crawler::Fetcher { client: &client,
                         cookie: args.cookie.as_deref(), headers: &args.headers,
                         rate_limiter: args.rate_limiter.clone() };

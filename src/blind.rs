@@ -1,7 +1,7 @@
 //! Blind XSS: tokenised payload generation (polyglot + DOM-snapshot),
 //! on-disk token->label persistence, and a self-hosted callback collector.
 
-use crate::payloads;
+use crate::{payloads, ui};
 use anyhow::Result;
 use serde::Serialize;
 use std::collections::BTreeMap;
@@ -62,9 +62,9 @@ pub async fn notify_webhook(client: &reqwest::Client, webhook: &str, hit: &serde
     let payload = serde_json::json!({ "text": text, "content": text, "hit": hit });
     match client.post(webhook).header("Content-Type", "application/json").body(payload.to_string())
         .timeout(std::time::Duration::from_secs(10)).send().await {
-        Ok(r) if r.status().is_success() => println!("[*] webhook notified ({})", r.status()),
-        Ok(r) => eprintln!("warning: webhook returned {}", r.status()),
-        Err(e) => eprintln!("warning: webhook notification failed: {e}"),
+        Ok(r) if r.status().is_success() => println!("{} webhook notified ({})", ui::tag("*"), r.status()),
+        Ok(r) => eprintln!("{} webhook returned {}", ui::e_tag("warn"), r.status()),
+        Err(e) => eprintln!("{} webhook notification failed: {e}", ui::e_tag("warn")),
     }
 }
 
@@ -98,18 +98,18 @@ pub fn spawn_tunnel(kind: &str, port: u16) -> Option<tokio::process::Child> {
             vec!["http".into(), port.to_string(), "--log=stdout".into()],
             "install: https://ngrok.com/download (or: winget install ngrok.ngrok / brew install ngrok), then `ngrok config add-authtoken <token>`"),
         other => {
-            eprintln!("warning: unknown --tunnel '{other}' (use cloudflared or ngrok); collector runs without a tunnel");
+            eprintln!("{} unknown --tunnel '{other}' (use cloudflared or ngrok); collector runs without a tunnel", ui::e_tag("warn"));
             return None;
         }
     };
     let Some(bin) = find_binary(bin_name) else {
-        eprintln!("warning: --tunnel {kind}: '{bin_name}' not found on PATH.");
+        eprintln!("{} --tunnel {kind}: '{bin_name}' not found on PATH.", ui::e_tag("warn"));
         eprintln!("  {install}");
         eprintln!("  then re-run, or expose manually: {bin_name} {} -- collector keeps running locally on port {port}",
             args.join(" "));
         return None;
     };
-    println!("[*] starting tunnel: {} {}", bin.display(), args.join(" "));
+    println!("{} starting tunnel: {} {}", ui::tag("*"), bin.display(), args.join(" "));
     match tokio::process::Command::new(&bin).args(&args)
         .stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped())
         .kill_on_drop(true).spawn()
@@ -126,8 +126,8 @@ pub fn spawn_tunnel(kind: &str, port: u16) -> Option<tokio::process::Child> {
                     while let Ok(Some(line)) = lines.next_line().await {
                         if !announced {
                             if let Some(url) = tunnel_url_from_line(&line) {
-                                println!("[+] tunnel up: {url}");
-                                println!("[+] use as blind callback: xssferret blind --callback {url} --label <field>");
+                                println!("{} tunnel up: {}", ui::tag("+"), ui::cyan(&url));
+                                println!("{} use as blind callback: xssferret blind --callback {url} --label <field>", ui::tag("+"));
                                 announced = true;
                             }
                         }
@@ -137,7 +137,7 @@ pub fn spawn_tunnel(kind: &str, port: u16) -> Option<tokio::process::Child> {
             Some(child)
         }
         Err(e) => {
-            eprintln!("warning: could not start {bin_name}: {e}; collector runs without a tunnel");
+            eprintln!("{} could not start {bin_name}: {e}; collector runs without a tunnel", ui::e_tag("warn"));
             None
         }
     }
@@ -151,11 +151,11 @@ pub fn spawn_tunnel(kind: &str, port: u16) -> Option<tokio::process::Child> {
 pub async fn listen(host: &str, port: u16, webhook: Option<String>, tunnel: Option<String>) -> Result<()> {
     let listener = tokio::net::TcpListener::bind((host, port)).await?;
     let client = reqwest::Client::new();
-    println!("[*] Blind XSS collector listening on {host}:{port} (hits -> {HITS_LOG}, tokens -> {TOKENS_DB})");
-    if let Some(w) = &webhook { println!("[*] webhook notifications -> {w}"); }
+    println!("{} Blind XSS collector listening on {} (hits -> {HITS_LOG}, tokens -> {TOKENS_DB})", ui::tag("*"), ui::bold(&format!("{host}:{port}")));
+    if let Some(w) = &webhook { println!("{} webhook notifications -> {w}", ui::tag("*")); }
     // keep the tunnel child alive for the collector's lifetime
     let _tunnel_child = tunnel.as_deref().and_then(|kind| spawn_tunnel(kind, port));
-    println!("[*] Ctrl+C to stop");
+    println!("{} Ctrl+C to stop", ui::dim("[*]"));
     loop {
         let (mut sock, addr) = listener.accept().await?;
         let (client, webhook) = (client.clone(), webhook.clone());
@@ -180,7 +180,7 @@ pub async fn listen(host: &str, port: u16, webhook: Option<String>, tunnel: Opti
                 "matched_label": label, "body": body.chars().take(5000).collect::<String>(),
                 "headers": head.lines().skip(1).collect::<Vec<_>>(),
             });
-            println!("[HIT] {} from {}{}", hit["path"], addr.ip(),
+            println!("{} {} from {}{}", ui::tag("HIT"), hit["path"], addr.ip(),
                 label.as_ref().map(|l| format!(" (label: {l})")).unwrap_or_default());
             use std::io::Write;
             if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(HITS_LOG) {

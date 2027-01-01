@@ -4,6 +4,7 @@
 //! loaded in headless Chrome and links/forms are collected from the
 //! post-JS DOM (SPA routes, JS-injected forms).
 
+use crate::ui;
 use serde::Serialize;
 use std::collections::BTreeSet;
 use url::Url;
@@ -278,12 +279,12 @@ pub async fn crawl_opts(f: &Fetcher<'_>, start: &Url, opts: CrawlOpts) -> CrawlR
             ro.chrome_path.as_deref(), ro.timeout).await {
             Ok(mut v) => {
                 v.set_rate_limiter(f.rate_limiter.clone());
-                eprintln!("rendering pages in headless Chrome ({})...", v.chrome_path.display());
+                eprintln!("{} rendering pages in headless Chrome ({})...", ui::e_tag("*"), v.chrome_path.display());
                 Some(v)
             }
             Err(e) => {
                 report.render_note = Some(format!("--render skipped: {e}"));
-                eprintln!("warning: --render skipped: {e}");
+                eprintln!("{} --render skipped: {e}", ui::e_tag("warn"));
                 None
             }
         },
@@ -313,7 +314,7 @@ pub async fn crawl_opts(f: &Fetcher<'_>, start: &Url, opts: CrawlOpts) -> CrawlR
             break;
         }
         if opts.progress {
-            eprintln!("[crawl] depth {depth}: fetching {} page(s) ({} visited, {} discovered)",
+            eprintln!("{} depth {depth}: fetching {} page(s) ({} visited, {} discovered)", ui::e_tag("crawl"),
                 level.len(), seen.len(), discovered.len());
         }
         let mut set = tokio::task::JoinSet::new();
