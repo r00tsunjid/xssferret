@@ -2,7 +2,7 @@
 
 [![Rust](https://img.shields.io/badge/Rust-stable-orange?logo=rust)](https://rustup.rs)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Version](https://img.shields.io/badge/version-0.4.0-green.svg)](Cargo.toml)
+[![Version](https://img.shields.io/badge/version-0.5.0-green.svg)](Cargo.toml)
 
 A fast, single-binary Rust XSS scanner that combines the best techniques
 from Dalfox, XSStrike, kxss/Gxss, Burp DOM Invader, XSS Hunter and
@@ -28,13 +28,14 @@ illegal. The author accepts no liability for misuse.
 | **WAF fingerprinting** (Cloudflare, Akamai, Sucuri, Imperva, AWS WAF, ModSecurity) | XSStrike |
 | GET, **POST form and POST JSON** parameter testing (`--post`, `--json`) | Dalfox |
 | **Header reflection** check — User-Agent / Referer / X-Forwarded-For (`--scan-headers`) | XSS Hunter |
-| **Same-origin crawler** — links, forms, `robots.txt`/`sitemap.xml` seeding, JS-mined API endpoints, concurrent fetching; `--render` loads each page in headless Chrome and collects links/forms from the **post-JS DOM** (SPA routes, JS-injected forms) | OWASP ZAP spider |
-| **Stored-XSS second-order check** (`--stored`, `--stored-url`, `--stored-wait`) — inject marker+payload, re-fetch same + listing pages; `--verify` confirms execution on the listing page | Dalfox |
-| **Built-in rate limiting** (`--rate-limit N` req/sec token bucket shared across threads) + `--delay` | Dalfox |
+| **Same-origin crawler** — links, forms, `robots.txt`/`sitemap.xml` seeding, JS-mined API endpoints, concurrent fetching; `--render` loads each page in headless Chrome and collects links/forms from the **post-JS DOM** (SPA routes, JS-injected forms); `--render-interact` also **scrolls + clicks safe buttons/links**; `--depth` / `--include-subdomains` control scope | OWASP ZAP spider |
+| **`domain` sweep** — one domain in, everything tested: deep crawl + robots/sitemap + JS mining + **built-in common-path probing** + **Wayback CDX archive URLs** + **parameter discovery** (common param names, reflection-confirmed), deduped, then **all param'd URLs + GET/POST forms + DOM** scanned with progress + summary | gau/waybackurls + Dalfox + ZAP |
+| **Stored-XSS second-order check** (`--stored`, `--stored-url`, `--stored-wait`) — inject marker+payload, re-fetch same + listing pages; listing/admin check pages are **auto-discovered from the crawl** when no `--stored-url` is given; `--verify` confirms execution on the listing page | Dalfox |
+| **Built-in rate limiting** (`--rate-limit N` req/sec token bucket shared across threads; Chrome verify/render/dynamic page loads count one token each) + `--delay` | Dalfox |
 | **DOM taint tracking** — reassignment/`+=`, concat, template literals, array/object members, destructuring, **function parameters + returns, closures**, known-sanitizer awareness + inline event-handler scan + **postMessage origin-check detector (CWE-346)** | Burp DOM Invader (static) |
 | **Dynamic DOM scan** (`--dynamic` / `--dynamic-dom`) — instrumented headless Chrome, canary in `location.hash`/`search` traced into real sinks | Burp DOM Invader |
 | **Headless-browser verification** (`--verify`) — payload must actually execute | Dalfox |
-| **Blind XSS** — tokenised payloads, multi-context polyglot, DOM-snapshot capture, token→label persistence, built-in collector (`listen`) with **webhook notifications** (`--webhook`, Slack/Discord/generic JSON) | XSS Hunter |
+| **Blind XSS** — tokenised payloads, multi-context polyglot, DOM-snapshot capture, token→label persistence, built-in collector (`listen`) with **webhook notifications** (`--webhook`) and **tunnel helper** (`--tunnel cloudflared\|ngrok` spawns it if installed and prints the public callback URL) | XSS Hunter |
 | Text / JSON / **HTML reports with remediation notes**, URL-list + stdin pipeline, `--threads` concurrency | Dalfox |
 
 Accuracy rules: a finding is `reflected_unencoded` only when the exact
@@ -66,6 +67,16 @@ cargo build --release
 ## Usage
 
 ```bash
+# ONE DOMAIN IN, EVERYTHING TESTED: deep crawl + robots/sitemap + JS
+# mining + common paths + Wayback CDX + parameter discovery, then scan
+# ALL param'd URLs + forms + DOM (progress on stderr, summary in report)
+xssferret domain example.com
+xssferret domain example.com --include-subdomains --max-pages 500 --depth 6 \
+  --threads 10 --rate-limit 5 --render-interact --verify --stored \
+  --format html --output report.html
+# opt out of pieces: --no-wayback --no-common-paths --no-param-discovery
+# cap targets: --max-scan-targets 100 (default 0 = test everything found)
+
 # Crawl: map links, forms, robots/sitemap seeds, JS endpoints
 xssferret crawl "https://target.example/" --max-pages 40
 # SPA? Render JS in headless Chrome first, politely (5 req/sec max)
@@ -79,9 +90,9 @@ xssferret scan "https://target.example/search?q=test"
 xssferret scan "https://target.example/search?q=test" \
   --per-char --scan-headers --encoders --verify --dynamic-dom
 
-# Stored XSS: inject, then re-check the listing page (+ browser-verify)
-xssferret scan "https://target.example/comment?msg=hi" --stored \
-  --stored-url "https://target.example/comments" --verify
+# Stored XSS: inject, then re-check listing pages (+ browser-verify).
+# No --stored-url? Listing/admin pages are auto-discovered by crawling.
+xssferret scan "https://target.example/comment?msg=hi" --stored --verify
 
 # POST form / JSON body parameters
 xssferret scan "https://target.example/submit?msg=hi" --post
@@ -104,9 +115,9 @@ cat urls.txt | xssferret scan --list - --threads 10 --format json
 # Blind XSS: generate tokenised payloads, run your own collector
 xssferret blind --callback https://your-id.oast.site --label ticket_subject
 xssferret listen --port 8000 --webhook https://hooks.slack.com/services/XXX
-# no public IP? expose the collector with your own tunnel, e.g.
-#   cloudflared tunnel --url http://localhost:8000
-# then use the tunnel URL as the --callback
+# no public IP? let xssferret spawn the tunnel and print the callback URL:
+xssferret listen --port 8000 --tunnel cloudflared   # or --tunnel ngrok
+# (needs cloudflared/ngrok installed; otherwise it prints install steps)
 # …or inject blind payloads during a scan (opt-in)
 xssferret scan "https://target.example/feedback?msg=hi" \
   --blind "https://your-id.oast.site" --blind-inject
@@ -121,6 +132,12 @@ Run `xssferret <command> --help` for all options (`--timeout`, `--delay`,
 
 ## How it works
 
+0. **Domain sweep** (`domain`) — Wayback CDX archive URLs + common-path
+   probing seed a deep crawl; JS endpoints are mined; parameter
+   discovery probes each unique path once with ~50 common param names
+   (distinct markers, reflection = candidate); everything is deduped
+   (path + param-name set) and **all** param'd URLs, GET/POST forms
+   and DOM surfaces are scanned, with progress and a summary block.
 1. **Crawl** (optional) — same-origin BFS seeded from `robots.txt` /
    `sitemap.xml`; forms and JS-mined endpoints (`fetch`, `axios`, `$.ajax`,
    XHR, `/api/` paths) are collected for follow-up. `--render` also loads
@@ -136,8 +153,8 @@ Run `xssferret <command> --help` for all options (`--timeout`, `--delay`,
 5. **DOM analysis** — taint tracking follows
    `location.hash` → variable → `innerHTML` through reassignments, `+=`,
    concat, template literals, array/object members, destructuring,
-   same-script function parameters/returns and closures (inline +
-   external same-origin scripts; known sanitizers like
+   function parameters/returns and closures, **across files** (inline +
+   external same-origin scripts analysed together; known sanitizers like
    `DOMPurify.sanitize` clear taint), flags `postMessage` handlers
    using `event.data` without an `event.origin` check, and
    `--dynamic` confirms real flows in instrumented headless Chrome.
@@ -161,25 +178,31 @@ Run `xssferret <command> --help` for all options (`--timeout`, `--delay`,
 ## Honest limitations
 
 - Static DOM taint tracking is heuristic, not a full JS AST: it follows
-  same-script function params/returns, closures, concat/template
-  literals and array/object/destructuring flows, but cross-file calls,
-  minified/framework internals (React/Vue render paths) and unknown
-  sanitizers can still fool it — confirm with `--dynamic`.
-- `--render` needs a local Chrome/Chromium, waits ~1.2s for async DOM
-  updates, and does not click, scroll, or log in (cookie/header auth
-  only) — interaction-gated SPA routes can still be missed; katana
-  feeding `--list` remains a good complement.
-- `--stored` only re-checks the same URL plus `--stored-url` pages you
-  name; it does not discover admin/listing pages by itself (pair it
-  with `crawl`/`full` output). The injected payload carries a scanner
-  marker so `--verify` can prove execution.
-- Blind XSS has no hosted SaaS and no built-in tunnel: use `listen`
-  behind your own tunnel (`cloudflared tunnel --url
-  http://localhost:8000`, ngrok), interact.sh or Burp Collaborator as
-  the callback; `--webhook` notifies you on each hit.
-- `--rate-limit` counts scanner/crawler HTTP requests in this process;
-  headless-Chrome page loads (`--verify`, `--dynamic`, `--render`) and
-  other tools you run in parallel are not counted.
+  function params/returns, closures, concat/template literals,
+  array/object/destructuring and **cross-file** flows (inline +
+  external scripts together), but minified/framework internals
+  (React/Vue render paths), dynamic imports and unknown sanitizers can
+  still fool it — confirm with `--dynamic`.
+- `--render` / `--render-interact` need a local Chrome/Chromium.
+  Interact scrolls and clicks safe buttons/links (navigation
+  suppressed, destructive labels and form submits skipped), but it
+  does not log in (cookie/header auth only), type into fields, or
+  solve CAPTCHAs — auth-gated SPA routes can still be missed.
+- `--stored` auto-discovers listing/admin-looking pages from the
+  crawl (or use `--stored-url`); a stored payload rendering only on a
+  page the crawl never reached (e.g. a separate admin host) is missed.
+- Blind XSS has no hosted SaaS: `listen --tunnel cloudflared|ngrok`
+  spawns your installed tunnel binary and prints the callback URL, or
+  use interact.sh / Burp Collaborator. `--webhook` notifies per hit.
+- `--rate-limit` counts scanner/crawler HTTP requests plus one token
+  per Chrome page load in this process; subresources a page fetches
+  and other tools you run in parallel are not individually counted.
+- `domain` Wayback CDX and common-path probing add requests before
+  the crawl (`--no-wayback` / `--no-common-paths` to skip); archived
+  URLs may be dead — they are crawl seeds/scan candidates, and dead
+  ones simply fail to fetch. Parameter discovery only confirms
+  *reflecting* params; non-reflecting stored/blind params need forms
+  or manual testing.
 
 ## Roadmap
 
@@ -192,6 +215,10 @@ Run `xssferret <command> --help` for all options (`--timeout`, `--delay`,
 - [x] JS-rendering crawler (`--render`)
 - [x] Built-in rate limiting (`--rate-limit`)
 - [x] Blind-XSS webhook notifications (`--webhook`)
+- [x] `domain` sweep (Wayback CDX + common paths + parameter discovery)
+- [x] Render interaction (`--render-interact` scroll/click)
+- [x] Cross-file DOM taint, stored auto-discovery, Chrome rate-limit counting
+- [x] Blind tunnel helper (`listen --tunnel cloudflared|ngrok`)
 
 ## License
 
